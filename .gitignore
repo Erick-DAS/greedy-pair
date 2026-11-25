@@ -1,0 +1,14 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# build artifacts
+*.egg-info/
+
+# raw run logs stay out of git only if the repo ever goes public; see AGENTS.md.
+# by decision (25/11/2026) the repo is PRIVATE and raw logs ARE versioned, so nothing here.

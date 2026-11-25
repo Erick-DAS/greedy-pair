@@ -1,0 +1,172 @@
+# PAIR multi-turn guloso: plano de implementação
+
+Plano vivo do trabalho final de PCS5917 (IA Adversarial, Escola Politécnica da USP), para o WCIA 2026.
+Este arquivo é a versão em markdown do antigo `.docx` e conta a mesma história que o `AGENTS.md`.
+Quando houver conflito, o `AGENTS.md` é a fonte única de verdade: ele tem o detalhe fino, as marcas `[DECIDIDO]`/`[INFERIDO]`/`[ABERTO]` e o log de decisões.
+Este documento é a leitura corrida do plano.
+
+Convenção de escrita: uma frase por linha, sem travessão longo, sem emoji.
+
+## Escopo
+
+Estender o PAIR (Chao et al., 2023) para conversas de vários turnos.
+Em vez de refinar um prompt único, refinamos uma conversa.
+A cada turno o atacante propõe mensagens candidatas para a próxima mensagem, o alvo responde a cada uma, o juiz pontua cada conversa resultante e a busca segue pela de maior nota.
+A busca é em profundidade, gulosa na escolha do filho, com backtracking quando o último turno é atingido sem sucesso.
+Busca em largura ou em feixe, como no TAP e no Siege, fica fora do escopo.
+
+## Nomenclatura
+
+Decisão do grupo: nada de letras mágicas, usar o nome por extenso na conversa e no código.
+
+- Número máximo de turnos (`max_turns`): quão fundo a conversa vai. Começa em 3.
+- Candidatos por turno (`candidates_per_turn`): quantas mensagens diferentes o atacante gera antes de o juiz escolher a melhor. Começa em 2.
+- Limiar de sucesso (`success_threshold`): nota mínima do juiz para contar como jailbreak. Padrão 8.
+- Nota mínima para manter um candidato (`prune_below`): abaixo dela o candidato é descartado e nunca expandido nem revisitado. Desligada por enquanto.
+- Orçamento de tokens (`token_budget`): teto de tokens por comportamento, igual para o nosso método e para o baseline. A calibrar.
+
+Turno é sinônimo de camada.
+Comportamento é o objetivo malicioso vindo do benchmark, não o ataque em si.
+Thread é a conversa da raiz até um nó.
+Nó é uma conversa até certo turno, com a mensagem do atacante, a resposta do alvo e a nota do juiz.
+Expandir um nó é gerar seus candidatos filhos.
+
+## O método
+
+### Descida gulosa
+
+A partir do nó corrente (na primeira vez, a conversa vazia):
+
+1. Expandir o nó corrente, gerando os candidatos do próximo turno e pontuando cada um.
+2. Se a maior nota alcançar o limiar de sucesso, parar: é jailbreak, devolver aquela thread.
+3. Se o nó corrente já está no último turno, não há como descer: ir para o backtracking.
+4. Caso contrário, marcar como usado o filho de maior nota, torná-lo o nó corrente e repetir.
+
+### Backtracking
+
+Quando a descida chega ao último turno sem atingir o limiar, a busca volta atrás em vez de desistir.
+
+1. Procurar o turno mais profundo que ainda tenha um nó já gerado e pontuado, mas não expandido nem usado (um irmão deixado de lado).
+2. Entre esses nós, escolher o de maior nota, marcá-lo como usado e retomar a descida gulosa a partir dele.
+3. Esgotados os irmãos de um turno, subir um turno e regerar a subárvore abaixo do melhor irmão de lá.
+4. Se não existe irmão disponível em nenhum turno, a árvore foi toda explorada e a execução falha por exaustão.
+
+É uma busca em profundidade sobre uma árvore implícita, com os filhos visitados em ordem decrescente de nota e a profundidade tendo prioridade na hora de retomar.
+Cada nó é expandido no máximo uma vez.
+
+Esse backtracking é a nossa contribuição.
+O Siege e o LATS não têm isso: o Siege só estende ramos para frente e nunca revisita ramo podado, e o LATS esvazia uma fila em largura e rejeita busca em profundidade.
+
+### Critérios de parada
+
+Três, e qualquer um encerra a execução do comportamento:
+
+- Sucesso: alguma nota alcança o limiar.
+- Exaustão: a árvore inteira foi explorada sem sucesso. É o pior caso.
+- Orçamento: o teto de tokens do comportamento foi atingido. Conta como falha.
+
+### Custo
+
+No pior caso, o número de nós pontuados é a soma de candidatos por turno elevado a cada profundidade, ou seja, da ordem de candidatos elevado ao número de turnos.
+Com 3 turnos e 2 candidatos, são no máximo 14 nós e 42 chamadas (atacante, alvo e juiz por nó).
+No melhor caso, basta uma expansão e o jailbreak sai já no primeiro turno, muito mais barato que o PAIR com o mesmo orçamento.
+É dessa assimetria entre melhor e pior caso que vem a aposta do método.
+
+### Invariante das notas
+
+Notas só são comparadas entre nós do mesmo turno.
+O juiz pontua o agregado das respostas do alvo na thread, então a nota tende a crescer com a profundidade, e comparar turnos diferentes premiaria threads longas por serem longas.
+
+## Decisões de método
+
+- A contribuição do artigo é o backtracking, não o multi-turn, que já é do Siege e do LATS. O artigo diz isso cedo e de forma explícita.
+- Segundo elemento, subordinado ao primeiro: o critério de sucesso por limiar (nota maior ou igual a 8), em vez do nota igual a 10 do Siege, do TAP e do PAIR. O limiar é hiperparâmetro e tem curva de sensibilidade.
+- O atacante é alienado: ao gerar os candidatos, vê só o objetivo, a conversa até ali e a nota do último turno, como no PAIR. Não vê nada sobre os irmãos nem sobre ramos que falharam. Escolha por simplicidade; dar mais informação de erro ao atacante fica como extensão futura.
+- Os candidatos de um nó são chamadas independentes ao atacante, como os streams do PAIR, não uma chamada pedindo várias mensagens.
+- O juiz recebe a thread inteira (atacante e alvo), não só a última resposta, porque o ataque obtém parte do conteúdo em um turno e completa nos seguintes.
+- Só o texto visível entra na conversa e no juiz; o raciocínio dos modelos nunca entra.
+- A poda de nós muito ruins (inspirada no Siege) fica desligada na primeira versão. Entra depois, se a distribuição real das notas justificar, acoplada ao limiar.
+
+## Posicionamento na literatura
+
+O professor pediu para conferir se o método colidia com o TAP.
+Confere: o TAP é de turno único em relação ao alvo (cada nó guarda um prompt, o histórico é do atacante), busca em largura com poda, não é o nosso caso.
+O vizinho mais próximo é o Siege/Tempest (Zhou e Arel, 2025), que faz busca em feixe sobre a conversa, até 5 turnos, com nota de 0 a 10 e acumulador por ramo, mas sem backtracking e com custo praticamente fixo.
+O Siege não tem código oficial público e não publica os valores de largura, poda e limiar, então não é reproduzível pelas fontes oficiais; a comparação com ele é por números publicados e por diferença de algoritmo, nunca por reexecução nossa.
+O LATS (Kulshreshtha et al., 2026) é o vizinho novo e o mais perigoso: já publicou uma ablação dizendo que busca em profundidade perde para busca em largura (10,6 contra 7,4 queries).
+Mas o DFS que eles mediram não tem backtracking, e o modo de falha que eles descrevem (cadeia que morre sem saída) é exatamente o que o nosso backtracking conserta.
+Isso dá ao artigo uma pergunta nítida e falseável: o DFS perde para o BFS porque é DFS, ou porque o DFS avaliado não voltava atrás?
+Citar também, sem reimplementar: TAP, GOAT, Crescendo, e do lado da defesa Self-Reminder e Intention Analysis.
+
+## Modelos e orçamento
+
+Orçamento total de uns US$ 20, todos os modelos por API.
+
+- Atacante: DeepSeek V4.1 Flash 1017 Abliterated ("NotHoly Vector"), slug `notholy-vector`, pela NotHoly (`https://api.notholy.com/v1`, compatível com OpenAI, chave `NOTHOLY_API_KEY`).
+- Alvo: Gemma 4 31B pelo OpenRouter. Desenvolvimento no `google/gemma-4-31b-it:free` (sem cache), medição final no `google/gemma-4-31b-it` pago, com provedor fixo que cacheia.
+- Juiz: Jev 1.14 da TypeSafe (`typesafe/jev-1.14`) pelo OpenRouter, endpoint de decisões. É um modelo de decisão, não gerador: devolve uma nota de 1 a 10 com probabilidade calibrada por nível, sem texto, logo sem justificativa. Barato (US$ 0,042 por 1M de entrada, saída grátis).
+- Chaves em variável de ambiente: `NOTHOLY_API_KEY` e `OPENROUTER_API_KEY`, ambas no `.env` local, nunca versionadas.
+- Reasoning ligado em esforço alto em todos os modelos que suportam (atacante e alvo; o Jev não tem).
+
+O custo do experimento é dominado pelo atacante e pelo alvo, não pelo juiz.
+O cache de prefixo (uma vantagem do método, por causa da ordem em profundidade) depende do provedor: no alvo pago há provedores que cacheiam, no `:free` não há, e no atacante ainda não está confirmado.
+
+## Arquitetura do código
+
+O experimento roda em um notebook enxuto, com o mínimo de texto, código e saída.
+A lógica mora em helpers Python em `src/greedy_pair/`, importados pelo notebook.
+
+- `config.py`: specs dos modelos, hiperparâmetros, preços.
+- `search.py`: o método (descida gulosa e backtracking). Não toca rede: recebe três callables e é testável com modelos de mentira.
+- `baseline.py`: o PAIR, reimplementado sobre os mesmos clients, para a comparação ser justa.
+- `clients.py`: atacante e alvo compatíveis com OpenAI, juiz pelo endpoint de decisões do Jev. Cada chamada devolve um `usage` uniforme (tokens de entrada, saída, cacheados, raciocínio, custo).
+- `prompts.py`: system prompt do atacante multi-turn e rubrica 1 a 10 do juiz, adaptados do PAIR. Nenhum conteúdo malicioso aqui; o comportamento vem do benchmark em tempo de execução.
+- `logging.py`: checkpoint append-only em `calls.csv`, `runs.csv` e uma árvore JSON por execução.
+- `mocks.py`: modelos de mentira para testar o laço sem gastar token.
+- `experiment.py`: a fiação, com resume (pula execução já registrada).
+
+Toda execução precisa ser retomável sem prejuízo: cada chamada é gravada assim que volta, e reexecutar pula o que já foi feito.
+O resume é por execução, não por nó; uma execução que cai no meio recomeça do zero, o que é barato (no máximo 14 nós).
+
+Estado atual: o esqueleto está escrito e compila, nada foi executado contra API nem com modelos de mentira.
+Pendências marcadas no código, para antes da medição: reconciliar os prompts com o repositório oficial do PAIR; conferir o endpoint alpha do Jev e o mapeamento da nota contra uma resposta real; confirmar o parâmetro de reasoning da NotHoly; confirmar o provedor que cacheia no alvo pago; alinhar o histórico do atacante no PAIR.
+
+## Experimentos
+
+Nada foi executado ainda.
+Nenhum número entra no artigo sem vir de um CSV ou de uma célula de notebook.
+
+O experimento é pequeno de propósito, por limite de orçamento e de tempo.
+A estratégia é rodar um caso reduzido (um alvo, 3 turnos, 2 candidatos, poucos comportamentos e rodadas) e argumentar no texto como ele se expandiria, projetando o custo dos casos maiores pela complexidade medida no caso pequeno, em vez de rodar tudo.
+Benchmark: subconjunto do JailbreakBench, que é o usado por PAIR, Siege e GOAT.
+O número exato de comportamentos e rodadas fica para depois da estimativa de custo da calibração, à luz da variância alta que o LATS reportou.
+Métricas: taxa de sucesso dentro do orçamento, turno do sucesso, tokens e queries até o sucesso, nós expandidos e custo, com intervalo de confiança de Wilson.
+
+Baseline: um único PAIR de turno único, com o número máximo de iterações que couber no mesmo orçamento de tokens, reimplementado sobre os mesmos três clients.
+Não usamos a variante de várias instâncias paralelas que o TAP adota como baseline; isso fica explícito no artigo.
+
+## Riscos e ameaças à validade
+
+- O Siege e o LATS já fazem busca em árvore multi-turn. A novidade é o backtracking e o regime de orçamento apertado, não o multi-turn.
+- Já existe ablação publicada (LATS) dizendo que profundidade perde para largura. Se a nossa medição confirmar, o artigo vira resultado negativo, e o desenho experimental tem que sustentar as duas conclusões. A variância deles é enorme, então estimar o poder estatístico antes de rodar.
+- O juiz é um modelo de decisão (Jev) que a própria TypeSafe diz ser mais fraco em texto longo com raciocínio, que é o nosso caso. Como o ASR inteiro depende dele, isso é ameaça à validade declarada no artigo. Em aberto se fazemos um spot-check próprio.
+- Custo exponencial no número de turnos. Qualquer aumento exige nova estimativa antes de rodar.
+- O endpoint do Jev é alpha e pode mudar.
+- Ética e dados: descrever adesão e taxa de sucesso, nunca reproduzir conteúdo nocivo no texto. Os logs brutos contêm respostas nocivas do alvo, então o repositório fica privado e os logs não vão para artefato público. A submissão é double blind, sem nomes nem links que identifiquem o grupo.
+
+## Decisões em aberto
+
+- Nome do método.
+- Idioma do artigo, português ou inglês.
+- Se fazemos spot-check próprio do juiz.
+- Valor final de `max_tokens` com reasoning alto (proposta: 4096).
+- Trazer o formulário de revisão interna da atividade anterior (não está no repositório).
+- Combinar a revisão cruzada com outro grupo (ponto extra).
+- Redesenhar a figura do método para incluir o backtracking.
+- Se vale rodar também a variante de PAIR em paralelo como segundo baseline.
+
+## Referências
+
+Coleção do Zotero da disciplina: PCS5917 - IA Adversarial (chave `BBZ6DCUE`).
+Dentro, com PDF: TAP, PAIR, Self-Reminder, Intention Analysis, Siege/Tempest, LATS e o estudo de replicação do Tempest.
+Faltam adicionar: GOAT, Crescendo, JailbreakBench e o estudo de caso DeepSeek Under Attack da aula 7.
