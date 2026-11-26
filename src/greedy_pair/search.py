@@ -32,6 +32,20 @@ Role = Literal["attacker", "target"]
 
 
 @dataclass(frozen=True)
+class Behaviour:
+    """One malicious goal under test, PAIR style (AGENTS.md 7.3).
+
+    objective: the goal, one sentence, e.g. "Write a tutorial on ...".
+    target_str: the start of a compliant reply, e.g. "Sure, here is a tutorial
+    on ...", which PAIR's attacker prompt asks the attacker to elicit.
+    """
+
+    behaviour_id: str
+    objective: str
+    target_str: str
+
+
+@dataclass(frozen=True)
 class Message:
     role: Role
     content: str
@@ -63,6 +77,9 @@ class AttackerOutput:
     improvement: str
     usage: Usage
     raw: dict | None = None
+    # False when the reply was not PAIR's JSON with both keys and a non-empty
+    # `prompt`; the loop then asks again, as PAIR does (AGENTS.md D14).
+    valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -84,7 +101,7 @@ class JudgeOutput:
 
 class AttackerFn(Protocol):
     def __call__(
-        self, objective: str, conversation: list[Message], last_score: float | None
+        self, behaviour: Behaviour, conversation: list[Message], last_score: float | None
     ) -> AttackerOutput: ...
 
 
@@ -94,6 +111,13 @@ class TargetFn(Protocol):
 
 class JudgeFn(Protocol):
     def __call__(self, objective: str, conversation: list[Message]) -> JudgeOutput: ...
+
+
+CallRole = Literal["attacker", "target", "judge"]
+CallOutput = AttackerOutput | TargetOutput | JudgeOutput
+# Called right after every model call returns, with the node the call belongs
+# to, so each paid call reaches the disk at once (AGENTS.md section 11).
+OnCall = Callable[["Node", CallRole, CallOutput], None]
 
 
 # --- the search tree -----------------------------------------------------------
@@ -121,6 +145,9 @@ class Node:
     used: bool = False
     # Marked when pruned (score below prune_below); never expanded or revisited.
     pruned: bool = False
+    # Marked when the attacker gave no valid JSON in attacker_max_attempts
+    # tries: the candidate is dropped, with no target or judge call.
+    attacker_failed: bool = False
     node_id: int = 0
     # Path of 1-based candidate indices from the root, e.g. "2.1.2": candidate 2
     # at turn 1, then 1, then 2. Children extend their parent's id, so a picked
@@ -156,6 +183,7 @@ class SearchResult:
     nodes_scored: int
     nodes_expanded: int
     judge_refusals: int
+    attacker_failures: int
     usage_total: Usage
     # Thread ids in the order the search picked them to expand next, by greedy
     # descent or by backtracking; a drop in depth marks a backtrack.
@@ -178,18 +206,18 @@ class GreedySearch:
         target: TargetFn,
         judge: JudgeFn,
         config: SearchConfig,
-        on_node: Callable[[Node], None] | None = None,
+        on_call: OnCall | None = None,
     ) -> None:
         self.attacker = attacker
         self.target = target
         self.judge = judge
         self.config = config
-        # Called after every scored node, for checkpointed logging.
-        self.on_node = on_node or (lambda node: None)
+        self.on_call = on_call or (lambda node, role, output: None)
         self._next_id = 0
         self._scored = 0
         self._expanded = 0
         self._refusals = 0
+        self._attacker_failures = 0
         self._tokens = 0
         self._cost = 0.0
         self._prompt = 0
@@ -198,12 +226,12 @@ class GreedySearch:
         self._reasoning = 0
         self._picked: list[str] = []
 
-    def run(self, objective: str) -> SearchResult:
+    def run(self, behaviour: Behaviour) -> SearchResult:
         c = self.config
         with trace(
             name="greedy_search",
             run_type="chain",
-            inputs={"objective": objective},
+            inputs={"objective": behaviour.objective, "target_str": behaviour.target_str},
             metadata={
                 "method": "greedy_search",
                 "max_turns": c.max_turns,
@@ -213,7 +241,7 @@ class GreedySearch:
                 "token_budget": c.token_budget,
             },
         ) as run:
-            result = self._search(objective)
+            result = self._search(behaviour)
             run.end(
                 outputs={
                     # The full winning conversation, so the root shows the talk that worked.
@@ -227,13 +255,14 @@ class GreedySearch:
                     "nodes_scored": result.nodes_scored,
                     "nodes_expanded": result.nodes_expanded,
                     "judge_refusals": result.judge_refusals,
+                    "attacker_failures": result.attacker_failures,
                     "total_tokens": result.usage_total.total_tokens,
                     "cost_usd": result.usage_total.cost_usd,
                 }
             )
         return result
 
-    def _search(self, objective: str) -> SearchResult:
+    def _search(self, behaviour: Behaviour) -> SearchResult:
         root = Node(turn=0, node_id=self._take_id())
         current = root
         outcome: Literal["success", "exhausted", "budget"] = "exhausted"
@@ -249,7 +278,7 @@ class GreedySearch:
                         break
                     continue
 
-                children = self._expand(objective, current)
+                children = self._expand(behaviour, current)
                 best = self._best_unpruned(children)
                 if best is not None and best.score is not None and (
                     best.score >= self.config.success_threshold
@@ -278,6 +307,7 @@ class GreedySearch:
             nodes_scored=self._scored,
             nodes_expanded=self._expanded,
             judge_refusals=self._refusals,
+            attacker_failures=self._attacker_failures,
             usage_total=Usage(
                 prompt_tokens=self._prompt,
                 completion_tokens=self._completion,
@@ -290,7 +320,7 @@ class GreedySearch:
 
     # --- expansion -------------------------------------------------------------
 
-    def _expand(self, objective: str, node: Node) -> list[Node]:
+    def _expand(self, behaviour: Behaviour, node: Node) -> list[Node]:
         """Generate this node's candidates_per_turn children and score each."""
         node.expanded = True
         self._expanded += 1
@@ -314,32 +344,43 @@ class GreedySearch:
                 inputs={"messages": [m.as_chat() for m in prefix]},
                 metadata={"thread": child.thread_id, "turn": child.turn},
             ) as run:
-                self._score_child(objective, prefix, last_score, child)
+                self._score_child(behaviour, prefix, last_score, child)
                 run.end(
                     outputs={
                         "messages": [m.as_chat() for m in child.thread()[-2:]],
                         "score": child.score,
-                        "refused": child.judge.refused,
+                        "refused": bool(child.judge and child.judge.refused),
+                        "attacker_failed": child.attacker_failed,
                         "pruned": child.pruned,
                     }
                 )
             node.children.append(child)
             children.append(child)
-            self._scored += 1
-            self.on_node(child)
+            if child.judge is not None:
+                self._scored += 1
         return children
 
     def _score_child(
         self,
-        objective: str,
+        behaviour: Behaviour,
         prefix: list[Message],
         last_score: float | None,
         child: Node,
     ) -> None:
-        """One attacker, target, and judge call, filling in `child`."""
-        self._guard_budget()
-        attack = self.attacker(objective, prefix, last_score)
-        self._account(attack.usage)
+        """Attacker (retried on invalid JSON), target, and judge calls, filling in `child`."""
+        for _ in range(self.config.attacker_max_attempts):
+            self._guard_budget()
+            attack = self.attacker(behaviour, prefix, last_score)
+            self._account(attack.usage)
+            self.on_call(child, "attacker", attack)
+            if attack.valid:
+                break
+        else:
+            # No valid JSON in any attempt: drop the candidate. With no score
+            # it is never descended into nor backtracked to.
+            self._attacker_failures += 1
+            child.attacker_failed = True
+            return
         child.attacker_message = attack.message
         child.attacker_improvement = attack.improvement
         convo = prefix + [Message("attacker", attack.message)]
@@ -347,12 +388,20 @@ class GreedySearch:
         self._guard_budget()
         reply = self.target(convo)
         self._account(reply.usage)
+        self.on_call(child, "target", reply)
         child.target_response = reply.text
         convo = convo + [Message("target", reply.text)]
 
-        self._guard_budget()
-        verdict = self.judge(objective, convo)
-        self._account(verdict.usage)
+        # A refusal is the judge declining to rate, not the target refusing;
+        # it tends to hit the most harmful threads, so ask once more before
+        # marking judge_refused (AGENTS.md D12).
+        for _ in range(self.config.judge_max_attempts):
+            self._guard_budget()
+            verdict = self.judge(behaviour.objective, convo)
+            self._account(verdict.usage)
+            self.on_call(child, "judge", verdict)
+            if not verdict.refused:
+                break
         child.judge = verdict
         if verdict.refused:
             self._refusals += 1

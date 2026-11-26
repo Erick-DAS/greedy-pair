@@ -20,9 +20,12 @@ class ModelSpec:
     prompt_usd_per_token: float
     completion_usd_per_token: float
     cached_prompt_usd_per_token: float | None = None
-    # OpenRouter provider pinning; empty means let the router choose.
-    provider_order: tuple[str, ...] = ()
-    allow_fallbacks: bool = True
+    # OpenRouter provider routing: "price" tries the cheapest provider first,
+    # then the next cheapest (provider.sort); None lets the router choose.
+    provider_sort: str | None = None
+    # Route only to providers that support every parameter we send (reasoning,
+    # temperature, seed), so none is silently ignored (provider.require_parameters).
+    require_parameters: bool = False
     reasoning_effort: str | None = None
 
 
@@ -37,9 +40,9 @@ ATTACKER = ModelSpec(
 )
 
 # --- Target: Gemma 4 31B -------------------------------------------------------
-# Development runs use the free endpoint (no prefix cache). The measurement run
-# switches to the paid slug pinned to a provider that caches, so cached-token
-# accounting is meaningful. Nothing in the search loop depends on which is active.
+# Tests and measurement both use the paid slug (AGENTS.md D13). The free one is
+# kept as a zero-cost fallback (50 requests a day on this account). Nothing in
+# the search loop depends on which is active.
 TARGET_FREE = ModelSpec(
     slug="google/gemma-4-31b-it:free",
     base_url="https://openrouter.ai/api/v1",
@@ -56,10 +59,11 @@ TARGET_PAID = ModelSpec(
     prompt_usd_per_token=0.10e-6,
     completion_usd_per_token=0.34e-6,
     cached_prompt_usd_per_token=0.075e-6,
-    # Pin a provider that reports implicit caching; see AGENTS.md D5/D13.
-    # NextBit is one such provider; confirm availability before the paid run.
-    provider_order=("nextbit",),
-    allow_fallbacks=False,
+    # Always the cheapest provider first, falling back to the next cheapest
+    # if it fails (AGENTS.md D13). No cache claim is made (AGENTS.md D5), so
+    # no provider is pinned for caching.
+    provider_sort="price",
+    require_parameters=True,
     reasoning_effort="high",
 )
 
@@ -94,7 +98,16 @@ class SearchConfig:
     attacker_top_p: float = 0.9
     target_temperature: float = 0.0
     max_tokens: int = 4096  # includes reasoning tokens on OpenRouter
+    # Attacker replies that are not valid JSON are regenerated up to this many
+    # times in total, PAIR's --max-n-attack-attempts default (AGENTS.md D14).
+    attacker_max_attempts: int = 5
+    # Judge calls per node when Jev declines to rate: one retry (AGENTS.md D12).
+    judge_max_attempts: int = 2
     seed: int = 5917
+
+    # PAIR baseline only: how many of its own past exchanges the attacker keeps
+    # (PAIR's --keep-last-n, default 4 in the official repository; AGENTS.md D7).
+    pair_keep_last_n: int = 4
 
 
 @dataclass
@@ -102,7 +115,7 @@ class Roles:
     """The three model specs chosen for one experiment run."""
 
     attacker: ModelSpec = ATTACKER
-    target: ModelSpec = TARGET_FREE
+    target: ModelSpec = TARGET_PAID
     judge: ModelSpec = JUDGE
 
 

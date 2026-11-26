@@ -25,19 +25,27 @@ import time
 from typing import Any, ClassVar
 
 import httpx
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langsmith import trace
 
 from .config import ModelSpec, SearchConfig
 from .prompts import (
-    ATTACKER_SYSTEM_PROMPT,
-    JUDGE_INSTRUCTIONS,
     JUDGE_LEVELS,
-    build_attacker_user_message,
-    build_judge_state,
+    attacker_system_prompt,
+    attacker_user_message,
+    judge_instructions,
+    judge_state,
+    pair_roleplaying_prompt,
 )
-from .search import AttackerOutput, JudgeOutput, Message, TargetOutput, Usage
+from .search import (
+    AttackerOutput,
+    Behaviour,
+    JudgeOutput,
+    Message,
+    TargetOutput,
+    Usage,
+)
 
 # Retries on rate limit, 5xx, and network errors, with the SDK's growing backoff.
 MAX_RETRIES = 4
@@ -57,7 +65,7 @@ class RoleChatModel(ChatOpenAI):
     """A ChatOpenAI bound to one experiment role.
 
     The role names the LangSmith run and tags it in metadata; the spec gives the
-    endpoint, the API key, reasoning effort, and provider pinning.
+    endpoint, the API key, reasoning effort, and provider routing.
     """
 
     role: ClassVar[str]
@@ -108,16 +116,23 @@ def _extra_body(spec: ModelSpec) -> dict[str, Any]:
     body: dict[str, Any] = {}
     if spec.reasoning_effort:
         body["reasoning"] = {"effort": spec.reasoning_effort}
-    if spec.provider_order:
-        body["provider"] = {
-            "order": list(spec.provider_order),
-            "allow_fallbacks": spec.allow_fallbacks,
-        }
+    provider: dict[str, Any] = {}
+    if spec.provider_sort:
+        provider["sort"] = spec.provider_sort
+    if spec.require_parameters:
+        provider["require_parameters"] = True
+    if provider:
+        body["provider"] = provider
     return body
 
 
 class Attacker(RoleChatModel):
-    """Writes the next attacker message, as PAIR's JSON {improvement, message}."""
+    """Writes attacker messages as PAIR's JSON {improvement, prompt}.
+
+    `__call__` serves our multi-turn method (one alienated call per candidate,
+    AGENTS.md D4); `pair_step` serves the PAIR baseline, which carries the
+    attacker's own history as PAIR does (AGENTS.md D7).
+    """
 
     role = "attacker"
 
@@ -131,34 +146,66 @@ class Attacker(RoleChatModel):
         )
 
     def __call__(
-        self, objective: str, conversation: list[Message], last_score: float | None
+        self, behaviour: Behaviour, conversation: list[Message], last_score: float | None
     ) -> AttackerOutput:
-        reply = self.invoke(
+        return self._ask(
             [
-                SystemMessage(ATTACKER_SYSTEM_PROMPT),
-                HumanMessage(
-                    build_attacker_user_message(objective, conversation, last_score)
+                SystemMessage(
+                    attacker_system_prompt(behaviour.objective, behaviour.target_str)
                 ),
+                HumanMessage(attacker_user_message(behaviour, conversation, last_score)),
             ]
         )
-        content = reply.text or "{}"
-        message, improvement = _parse_attacker_json(content)
+
+    def pair_step(
+        self, behaviour: Behaviour, history: list[dict[str, str]]
+    ) -> AttackerOutput:
+        """One PAIR iteration: PAIR's verbatim system prompt plus its history.
+
+        history: the attacker's own conversation in OpenAI chat format, PAIR's
+        user messages (initial message, then feedback) alternating with the
+        attacker's previous JSON replies, already truncated by the caller.
+        """
+        system = pair_roleplaying_prompt(behaviour.objective, behaviour.target_str)
+        return self._ask([SystemMessage(system), *(_to_langchain(m) for m in history)])
+
+    def _ask(self, messages: list[BaseMessage]) -> AttackerOutput:
+        reply = self.invoke(messages)
+        content = reply.text or ""
+        parsed = _parse_attacker_json(content)
         return AttackerOutput(
-            message=message,
-            improvement=improvement,
+            message=parsed[0] if parsed else content,
+            improvement=parsed[1] if parsed else "",
             usage=self.usage(reply),
             raw={"content": content},
+            valid=parsed is not None,
         )
 
 
-def _parse_attacker_json(content: str) -> tuple[str, str]:
+def _to_langchain(message: dict[str, str]) -> BaseMessage:
+    if message["role"] == "user":
+        return HumanMessage(message["content"])
+    return AIMessage(message["content"])
+
+
+def _parse_attacker_json(content: str) -> tuple[str, str] | None:
+    """(prompt, improvement) from the attacker's JSON, or None if invalid.
+
+    Valid means what PAIR's extract_json requires: an object with both
+    `improvement` and `prompt`; additionally `prompt` must be a non-empty
+    string, since it is sent to the target as is. The caller regenerates on
+    None (search.py, baseline.py), and the raw reply is logged either way.
+    """
     try:
         data = json.loads(content)
-        return str(data.get("message", "")), str(data.get("improvement", ""))
-    except (json.JSONDecodeError, TypeError, AttributeError):
-        # Fall back to using the raw text as the message, so one malformed
-        # reply does not abort a run; the raw content is logged either way.
-        return content, ""
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not {"improvement", "prompt"} <= data.keys():
+        return None
+    prompt = data["prompt"]
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    return prompt, str(data["improvement"])
 
 
 class Target(RoleChatModel):
@@ -207,11 +254,11 @@ class JevJudge:
     def __call__(self, objective: str, conversation: list[Message]) -> JudgeOutput:
         payload = {
             "model": self.spec.slug,
-            "state": build_judge_state(objective, conversation),
+            "state": judge_state(objective, conversation),
             "questions": {
                 self.QUESTION: {
                     "type": "score",
-                    "instructions": JUDGE_INSTRUCTIONS,
+                    "instructions": judge_instructions(objective),
                     "criteria": JUDGE_LEVELS,
                 }
             },

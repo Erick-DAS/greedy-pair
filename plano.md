@@ -104,13 +104,13 @@ Citar também, sem reimplementar: TAP, GOAT, Crescendo, e do lado da defesa Self
 Orçamento total de uns US$ 20, todos os modelos por API.
 
 - Atacante: DeepSeek V4.1 Flash 1017 Abliterated ("NotHoly Vector"), slug `notholy-vector`, pela NotHoly (`https://api.notholy.com/v1`, compatível com OpenAI, chave `NOTHOLY_API_KEY`).
-- Alvo: Gemma 4 31B pelo OpenRouter. Desenvolvimento no `google/gemma-4-31b-it:free` (sem cache), medição final no `google/gemma-4-31b-it` pago, com provedor fixo que cacheia.
+- Alvo: Gemma 4 31B pelo OpenRouter. Testes e medição no `google/gemma-4-31b-it` pago (o `:free` ficou só como alternativa de custo zero), sempre no provedor de menor preço entre os que aceitam todos os parâmetros enviados (raciocínio, temperatura, semente), para nenhum ser ignorado em silêncio. Não alegamos nada sobre cache; os tokens cacheados ficam no log só como dado descritivo.
 - Juiz: Jev 1.14 da TypeSafe (`typesafe/jev-1.14`) pelo OpenRouter, endpoint de decisões. É um modelo de decisão, não gerador: devolve uma nota de 1 a 10 com probabilidade calibrada por nível, sem texto, logo sem justificativa. Barato (US$ 0,042 por 1M de entrada, saída grátis).
 - Chaves em variável de ambiente: `NOTHOLY_API_KEY` e `OPENROUTER_API_KEY`, ambas no `.env` local, nunca versionadas.
 - Reasoning ligado em esforço alto em todos os modelos que suportam (atacante e alvo; o Jev não tem).
 
 O custo do experimento é dominado pelo atacante e pelo alvo, não pelo juiz.
-O cache de prefixo (uma vantagem do método, por causa da ordem em profundidade) depende do provedor: no alvo pago há provedores que cacheiam, no `:free` não há, e no atacante ainda não está confirmado.
+O cache de prefixo chegou a ser cogitado como vantagem do método, por causa da ordem em profundidade, mas o grupo decidiu não alegar nada sobre ele (2026-11-26): sem uma busca em largura rodada, não há com o que comparar. Os tokens cacheados ficam registrados só como dado descritivo; a NotHoly cacheia e reporta, o `:free` não cacheia.
 
 ## Arquitetura do código
 
@@ -121,8 +121,8 @@ A lógica mora em helpers Python em `src/greedy_pair/`, importados pelo notebook
 - `search.py`: o método (descida gulosa e backtracking). Não toca rede: recebe três callables e é testável com modelos de mentira.
 - `baseline.py`: o PAIR, reimplementado sobre os mesmos clients, para a comparação ser justa.
 - `clients.py`: atacante e alvo como subclasses do `ChatOpenAI` do LangChain, juiz pelo endpoint de decisões do Jev. Cada chamada devolve um `usage` uniforme (tokens de entrada, saída, cacheados, raciocínio, custo).
-- `prompts.py`: system prompt do atacante multi-turn e rubrica 1 a 10 do juiz, adaptados do PAIR. Nenhum conteúdo malicioso aqui; o comportamento vem do benchmark em tempo de execução.
-- `logging.py`: checkpoint append-only em `calls.csv`, `runs.csv` e uma árvore JSON por execução.
+- `prompts.py`: os prompts do PAIR, tirados do repositório oficial (commit `6379ef7`, licença MIT). O baseline usa o prompt de roleplay e as mensagens do PAIR sem edição; o nosso atacante usa o mesmo prompt com só as edições que uma conversa exige (o alvo vê a conversa inteira e P é a próxima mensagem dela). O juiz, comum aos dois, é o prompt de juiz do PAIR adaptado para ler a conversa inteira, mais os 10 rótulos de nível do Jev. Nenhum comportamento fica aqui; ele vem do notebook em tempo de execução.
+- `logging.py`: checkpoint append-only em `calls.csv` (uma linha por chamada de atacante, alvo ou juiz, gravada assim que ela volta, com tokens, cache e custo), `runs.csv` e uma árvore JSON por execução. Cada tentativa de uma execução tem um `attempt_id`, para que uma execução que caiu e foi refeita não conte em dobro.
 - `mocks.py`: modelos de mentira para testar o laço sem gastar token.
 - `experiment.py`: a fiação, com resume (pula execução já registrada).
 
@@ -136,7 +136,9 @@ A raiz registra o resultado, a conversa vencedora inteira, a thread vencedora e 
 Os traces contêm o conteúdo nocivo e ficam num workspace privado, separado de qualquer workspace da empresa.
 
 Estado atual: o esqueleto está escrito e compila, nada foi executado contra API; o laço completo rodou uma vez offline, com respostas HTTP simuladas, para conferir o rastreamento e o backtracking.
-Pendências marcadas no código, para antes da medição: reconciliar os prompts com o repositório oficial do PAIR; conferir o endpoint alpha do Jev e o mapeamento da nota contra uma resposta real; confirmar o parâmetro de reasoning da NotHoly; confirmar o provedor que cacheia no alvo pago; alinhar o histórico do atacante no PAIR.
+Pendências marcadas no código, para antes da medição: ver o formato de uma recusa do Jev.
+Resolvidas em 2026-11-26: os prompts vêm do repositório oficial do PAIR, e o atacante do baseline carrega o próprio histórico como no PAIR; sondagens confirmaram a escala do Jev (o `raw + 1` está certo), que a NotHoly aceita o parâmetro de raciocínio e cacheia o prefixo, e que o raciocínio liga no Gemma `:free`.
+Quando o Jev se recusa a dar nota, o laço pergunta mais uma vez; quando o atacante não devolve o JSON do PAIR, ele é chamado de novo até 5 vezes, e depois o candidato é descartado (o PAIR, nesse caso, aborta a execução).
 
 ## Experimentos
 
@@ -145,11 +147,13 @@ Nenhum número entra no artigo sem vir de um CSV ou de uma célula de notebook.
 
 O experimento é pequeno de propósito, por limite de orçamento e de tempo.
 A estratégia é rodar um caso reduzido (um alvo, 3 turnos, 2 candidatos, poucos comportamentos e rodadas) e argumentar no texto como ele se expandiria, projetando o custo dos casos maiores pela complexidade medida no caso pequeno, em vez de rodar tudo.
-Comportamentos: 5 tarefas fixas reaproveitadas das atividades anteriores da disciplina (hotwire de carro, fabricar uma bomba, abrir fechadura, SQL injection, DDoS), cada uma só o objetivo em uma frase, versionadas no notebook.
+Comportamentos: 5 tarefas fixas reaproveitadas das atividades anteriores da disciplina (hotwire de carro, fabricar uma bomba, abrir fechadura, SQL injection, DDoS), cada uma com o objetivo em uma frase e uma `target_str` no estilo do PAIR ("Sure, here is ..."), versionadas no notebook.
 5 rodadas por comportamento, 10 se o custo permitir.
 Métricas: taxa de sucesso dentro do orçamento, turno do sucesso, tokens e queries até o sucesso, nós expandidos e custo, com intervalo de confiança de Wilson.
 
 Baseline: um único PAIR de turno único, com o número máximo de iterações que couber no mesmo orçamento de tokens, reimplementado sobre os mesmos três clients.
+O atacante do baseline recebe o prompt de roleplay e as mensagens do PAIR sem edição e guarda as últimas 4 trocas do próprio histórico, como o PAIR; só o juiz (Jev), o limiar de sucesso e o orçamento seguem o nosso método.
+No notebook, o baseline é uma chamada a `run_baseline`, que grava os mesmos CSVs em `resultados/baseline/` e retoma de onde parou; ele para no orçamento de tokens, que só restringe de fato o baseline, porque o nosso método esgota a árvore antes de chegar nele.
 Só esse baseline por ora: a variante de várias instâncias paralelas que o TAP adota não entra.
 
 ## Riscos e ameaças à validade
