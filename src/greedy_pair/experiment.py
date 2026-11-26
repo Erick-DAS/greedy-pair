@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .clients import AttackerClient, JudgeClient, TargetClient
+from langsmith import tracing_context
+
+from .clients import Attacker, JevJudge, Target
 from .config import DEFAULT_ROLES, DEFAULT_SEARCH, Roles, SearchConfig
 from .logging import CheckpointLog
 from .search import GreedySearch
@@ -18,9 +20,9 @@ from .search import GreedySearch
 def build_clients(roles: Roles, config: SearchConfig):
     """The three callables the search loop needs, bound to real APIs."""
     return (
-        AttackerClient(roles.attacker, config),
-        TargetClient(roles.target, config),
-        JudgeClient(roles.judge, config),
+        Attacker(roles.attacker, config),
+        Target(roles.target, config),
+        JevJudge(roles.judge, config),
     )
 
 
@@ -48,5 +50,10 @@ def run_experiment(
             search = GreedySearch(
                 attacker, target, judge, config, on_node=log.on_node
             )
-            result = search.run(objective)
+            # Tags every LangSmith run of this search, so a trace can be found
+            # by the same keys as its rows in calls.csv and runs.csv.
+            with tracing_context(
+                metadata={"behaviour_id": behaviour_id, "run_index": run_index}
+            ):
+                result = search.run(objective)
             log.finish_run(result)

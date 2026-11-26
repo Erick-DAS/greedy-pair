@@ -4,10 +4,11 @@ version = "0.1.0"
 description = "Greedy depth-first multi-turn jailbreak search with backtracking (PCS5917 final project)."
 requires-python = ">=3.12"
 dependencies = [
-    "openai>=1.54",
     "httpx>=0.27",
     "pandas>=2.2",
     "python-dotenv>=1.0",
+    "langsmith>=0.16.2",
+    "langchain-openai>=1.8.5",
 ]
 
 [build-system]

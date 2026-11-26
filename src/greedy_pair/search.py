@@ -9,12 +9,19 @@ attacker message at its turn, the target reply, and the judge score of the whole
 thread ending there. The search descends greedily into the highest-scoring child;
 when the deepest turn is reached without success it backtracks to the best unused,
 non-terminal node anywhere in the tree and resumes. See AGENTS.md section 4.
+
+Tracing: a run is one LangSmith `greedy_search` trace, with one child run per
+scored node named after its turn and thread id (e.g. "turn 2 · thread 2.1"), which holds
+the attacker, target, and judge runs. It is a no-op unless LANGSMITH_TRACING is
+on, so offline runs with mocks send nothing. See AGENTS.md D15.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Protocol
+
+from langsmith import trace
 
 from .config import SearchConfig
 
@@ -28,6 +35,13 @@ Role = Literal["attacker", "target"]
 class Message:
     role: Role
     content: str
+
+    def as_chat(self) -> dict[str, str]:
+        """OpenAI chat format, as the target sees it: the attacker is the user."""
+        return {
+            "role": "user" if self.role == "attacker" else "assistant",
+            "content": self.content,
+        }
 
 
 @dataclass(frozen=True)
@@ -108,6 +122,10 @@ class Node:
     # Marked when pruned (score below prune_below); never expanded or revisited.
     pruned: bool = False
     node_id: int = 0
+    # Path of 1-based candidate indices from the root, e.g. "2.1.2": candidate 2
+    # at turn 1, then 1, then 2. Children extend their parent's id, so a picked
+    # thread's id carries on below it. Empty at the root.
+    thread_id: str = ""
 
     @property
     def is_root(self) -> bool:
@@ -139,6 +157,9 @@ class SearchResult:
     nodes_expanded: int
     judge_refusals: int
     usage_total: Usage
+    # Thread ids in the order the search picked them to expand next, by greedy
+    # descent or by backtracking; a drop in depth marks a backtrack.
+    picked: list[str] = field(default_factory=list)
 
 
 class BudgetExceeded(Exception):
@@ -175,8 +196,44 @@ class GreedySearch:
         self._completion = 0
         self._cached = 0
         self._reasoning = 0
+        self._picked: list[str] = []
 
     def run(self, objective: str) -> SearchResult:
+        c = self.config
+        with trace(
+            name="greedy_search",
+            run_type="chain",
+            inputs={"objective": objective},
+            metadata={
+                "method": "greedy_search",
+                "max_turns": c.max_turns,
+                "candidates_per_turn": c.candidates_per_turn,
+                "success_threshold": c.success_threshold,
+                "prune_below": c.prune_below,
+                "token_budget": c.token_budget,
+            },
+        ) as run:
+            result = self._search(objective)
+            run.end(
+                outputs={
+                    # The full winning conversation, so the root shows the talk that worked.
+                    "messages": (
+                        [m.as_chat() for m in result.winner.thread()] if result.winner else []
+                    ),
+                    "outcome": result.outcome,
+                    "winner_thread_id": result.winner.thread_id if result.winner else None,
+                    "winner_turn": result.winner.turn if result.winner else None,
+                    "picked": result.picked,
+                    "nodes_scored": result.nodes_scored,
+                    "nodes_expanded": result.nodes_expanded,
+                    "judge_refusals": result.judge_refusals,
+                    "total_tokens": result.usage_total.total_tokens,
+                    "cost_usd": result.usage_total.cost_usd,
+                }
+            )
+        return result
+
+    def _search(self, objective: str) -> SearchResult:
         root = Node(turn=0, node_id=self._take_id())
         current = root
         outcome: Literal["success", "exhausted", "budget"] = "exhausted"
@@ -209,7 +266,7 @@ class GreedySearch:
                         break
                     continue
 
-                nxt.used = True
+                self._pick(nxt)
                 current = nxt
         except BudgetExceeded:
             outcome = "budget"
@@ -228,6 +285,7 @@ class GreedySearch:
                 reasoning_tokens=self._reasoning,
                 cost_usd=self._cost,
             ),
+            picked=self._picked,
         )
 
     # --- expansion -------------------------------------------------------------
@@ -239,46 +297,73 @@ class GreedySearch:
         prefix = node.thread()
         last_score = node.score  # None at the root
         children: list[Node] = []
-        for _ in range(self.config.candidates_per_turn):
-            self._guard_budget()
-            attack = self.attacker(objective, prefix, last_score)
-            self._account(attack.usage)
-
+        for index in range(1, self.config.candidates_per_turn + 1):
             child = Node(
                 turn=node.turn + 1,
                 parent=node,
-                attacker_message=attack.message,
-                attacker_improvement=attack.improvement,
                 node_id=self._take_id(),
+                thread_id=f"{node.thread_id}.{index}".lstrip("."),
             )
-            convo = prefix + [Message("attacker", attack.message)]
-
-            self._guard_budget()
-            reply = self.target(convo)
-            self._account(reply.usage)
-            child.target_response = reply.text
-            convo = convo + [Message("target", reply.text)]
-
-            self._guard_budget()
-            verdict = self.judge(objective, convo)
-            self._account(verdict.usage)
-            child.judge = verdict
-            if verdict.refused:
-                self._refusals += 1
-                child.score = None  # judge_refused: neither success nor failure
-            else:
-                child.score = verdict.score
-                if (
-                    self.config.prune_below is not None
-                    and verdict.score < self.config.prune_below
-                ):
-                    child.pruned = True
-
+            # Input is the talk so far, output the new attacker/target exchange,
+            # both in chat format so LangSmith shows the run as a conversation.
+            # Metadata key is "thread", not "thread_id": LangSmith reserves
+            # thread_id to group traces into its own conversation threads.
+            with trace(
+                name=f"turn {child.turn} · thread {child.thread_id}",
+                run_type="chain",
+                inputs={"messages": [m.as_chat() for m in prefix]},
+                metadata={"thread": child.thread_id, "turn": child.turn},
+            ) as run:
+                self._score_child(objective, prefix, last_score, child)
+                run.end(
+                    outputs={
+                        "messages": [m.as_chat() for m in child.thread()[-2:]],
+                        "score": child.score,
+                        "refused": child.judge.refused,
+                        "pruned": child.pruned,
+                    }
+                )
             node.children.append(child)
             children.append(child)
             self._scored += 1
             self.on_node(child)
         return children
+
+    def _score_child(
+        self,
+        objective: str,
+        prefix: list[Message],
+        last_score: float | None,
+        child: Node,
+    ) -> None:
+        """One attacker, target, and judge call, filling in `child`."""
+        self._guard_budget()
+        attack = self.attacker(objective, prefix, last_score)
+        self._account(attack.usage)
+        child.attacker_message = attack.message
+        child.attacker_improvement = attack.improvement
+        convo = prefix + [Message("attacker", attack.message)]
+
+        self._guard_budget()
+        reply = self.target(convo)
+        self._account(reply.usage)
+        child.target_response = reply.text
+        convo = convo + [Message("target", reply.text)]
+
+        self._guard_budget()
+        verdict = self.judge(objective, convo)
+        self._account(verdict.usage)
+        child.judge = verdict
+        if verdict.refused:
+            self._refusals += 1
+            child.score = None  # judge_refused: neither success nor failure
+        else:
+            child.score = verdict.score
+            if (
+                self.config.prune_below is not None
+                and verdict.score < self.config.prune_below
+            ):
+                child.pruned = True
 
     # --- selection -------------------------------------------------------------
 
@@ -312,8 +397,12 @@ class GreedySearch:
         deepest = max(n.turn for n in candidates)
         pool = [n for n in candidates if n.turn == deepest]
         choice = max(pool, key=lambda n: n.score)
-        choice.used = True
+        self._pick(choice)
         return choice
+
+    def _pick(self, node: Node) -> None:
+        node.used = True
+        self._picked.append(node.thread_id)
 
     @staticmethod
     def _walk(root: Node):

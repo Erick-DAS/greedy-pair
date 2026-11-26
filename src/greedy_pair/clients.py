@@ -1,12 +1,15 @@
-"""Thin wrappers around the three model APIs.
+"""The three experiment roles bound to real model APIs.
 
-Attacker and target are OpenAI-compatible chat endpoints. The judge (Jev) is
-TypeSafe's decision API, which is NOT a chat endpoint: it takes a `state` and a
-typed `score` question and returns a calibrated probability per level.
+Attacker and target are OpenAI-compatible chat endpoints, so each is a
+ChatOpenAI subclass (RoleChatModel) that takes its endpoint, key, and run name
+from its role and ModelSpec. The judge (Jev) is TypeSafe's decision API, which
+is NOT a chat endpoint: it takes a `state` and a typed `score` question and
+returns a calibrated probability per level, so it is a plain HTTP client.
 
-Each wrapper returns the role's output plus a uniform Usage, so the search loop
-and the logger never branch on which model produced a call. Network details,
-retries, and pricing live here; the loop stays pure.
+Each role returns its output plus a uniform Usage, so the search loop and the
+logger never branch on which model produced a call. Every call is traced to
+LangSmith as one `llm` run named after its role (attacker, target, judge) when
+LANGSMITH_TRACING is on; see AGENTS.md D15.
 
 The Jev decisions endpoint is marked alpha by OpenRouter and has not been
 exercised from this repository yet; its request/response handling below follows
@@ -19,10 +22,12 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
-from openai import OpenAI
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langsmith import trace
 
 from .config import ModelSpec, SearchConfig
 from .prompts import (
@@ -34,6 +39,9 @@ from .prompts import (
 )
 from .search import AttackerOutput, JudgeOutput, Message, TargetOutput, Usage
 
+# Retries on rate limit, 5xx, and network errors, with the SDK's growing backoff.
+MAX_RETRIES = 4
+
 
 def _key(spec: ModelSpec) -> str:
     value = os.environ.get(spec.api_key_env)
@@ -42,55 +50,61 @@ def _key(spec: ModelSpec) -> str:
     return value
 
 
-def _retry(call, *, attempts: int = 4, base_delay: float = 2.0):
-    """Retry on transient errors (rate limit, network) with growing backoff."""
-    last: Exception | None = None
-    for attempt in range(attempts):
-        try:
-            return call()
-        except (httpx.HTTPError, Exception) as exc:  # noqa: BLE001 - narrow below if needed
-            last = exc
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            transient = status in (408, 409, 429, 500, 502, 503, 504) or status is None
-            if not transient or attempt == attempts - 1:
-                raise
-            time.sleep(base_delay * (2**attempt))
-    assert last is not None
-    raise last
+# --- attacker and target: OpenAI-compatible chat models ------------------------
 
 
-def _usage_from_openai(resp: Any, spec: ModelSpec) -> Usage:
-    u = getattr(resp, "usage", None)
-    if u is None:
-        return Usage()
-    prompt = getattr(u, "prompt_tokens", 0) or 0
-    completion = getattr(u, "completion_tokens", 0) or 0
-    cached = 0
-    reasoning = 0
-    details = getattr(u, "prompt_tokens_details", None)
-    if details is not None:
-        cached = getattr(details, "cached_tokens", 0) or 0
-    cdetails = getattr(u, "completion_tokens_details", None)
-    if cdetails is not None:
-        reasoning = getattr(cdetails, "reasoning_tokens", 0) or 0
-    cost = getattr(u, "cost", None)
-    if cost is None:
-        billable_prompt = max(prompt - cached, 0)
-        cost = (
-            billable_prompt * spec.prompt_usd_per_token
-            + cached * (spec.cached_prompt_usd_per_token or spec.prompt_usd_per_token)
-            + completion * spec.completion_usd_per_token
+class RoleChatModel(ChatOpenAI):
+    """A ChatOpenAI bound to one experiment role.
+
+    The role names the LangSmith run and tags it in metadata; the spec gives the
+    endpoint, the API key, reasoning effort, and provider pinning.
+    """
+
+    role: ClassVar[str]
+    spec: ModelSpec
+
+    def __init__(self, spec: ModelSpec, max_tokens: int, **generation: Any) -> None:
+        super().__init__(
+            spec=spec,
+            name=self.role,
+            metadata={"role": self.role},
+            model=spec.slug,
+            base_url=spec.base_url,
+            api_key=_key(spec),
+            # max_tokens goes in the body: ChatOpenAI's own field is sent as
+            # max_completion_tokens, which OpenAI-compatible providers may ignore.
+            extra_body={**_extra_body(spec), "max_tokens": max_tokens},
+            max_retries=MAX_RETRIES,
+            **generation,
         )
-    return Usage(
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        cached_tokens=cached,
-        reasoning_tokens=reasoning,
-        cost_usd=float(cost),
-    )
+
+    def usage(self, reply: AIMessage) -> Usage:
+        """Tokens from the reply; cost as the provider reports it, else from spec prices."""
+        meta = reply.usage_metadata or {}
+        prompt = meta.get("input_tokens", 0)
+        completion = meta.get("output_tokens", 0)
+        cached = meta.get("input_token_details", {}).get("cache_read", 0) or 0
+        reasoning = meta.get("output_token_details", {}).get("reasoning", 0) or 0
+        cost = (reply.response_metadata.get("token_usage") or {}).get("cost")
+        if cost is None:
+            cost = (
+                max(prompt - cached, 0) * self.spec.prompt_usd_per_token
+                + cached
+                * (self.spec.cached_prompt_usd_per_token or self.spec.prompt_usd_per_token)
+                + completion * self.spec.completion_usd_per_token
+            )
+        return Usage(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            cached_tokens=cached,
+            reasoning_tokens=reasoning,
+            cost_usd=float(cost),
+        )
 
 
 def _extra_body(spec: ModelSpec) -> dict[str, Any]:
+    # Reasoning goes in the body, not ChatOpenAI's `reasoning` field, which
+    # would switch the client to OpenAI's Responses API.
     body: dict[str, Any] = {}
     if spec.reasoning_effort:
         body["reasoning"] = {"effort": spec.reasoning_effort}
@@ -102,41 +116,37 @@ def _extra_body(spec: ModelSpec) -> dict[str, Any]:
     return body
 
 
-class AttackerClient:
+class Attacker(RoleChatModel):
+    """Writes the next attacker message, as PAIR's JSON {improvement, message}."""
+
+    role = "attacker"
+
     def __init__(self, spec: ModelSpec, config: SearchConfig) -> None:
-        self.spec = spec
-        self.config = config
-        self._client = OpenAI(base_url=spec.base_url, api_key=_key(spec))
+        super().__init__(
+            spec,
+            config.max_tokens,
+            temperature=config.attacker_temperature,
+            top_p=config.attacker_top_p,
+            model_kwargs={"response_format": {"type": "json_object"}},
+        )
 
     def __call__(
         self, objective: str, conversation: list[Message], last_score: float | None
     ) -> AttackerOutput:
-        messages = [
-            {"role": "system", "content": ATTACKER_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": build_attacker_user_message(
-                    objective, conversation, last_score
+        reply = self.invoke(
+            [
+                SystemMessage(ATTACKER_SYSTEM_PROMPT),
+                HumanMessage(
+                    build_attacker_user_message(objective, conversation, last_score)
                 ),
-            },
-        ]
-        resp = _retry(
-            lambda: self._client.chat.completions.create(
-                model=self.spec.slug,
-                messages=messages,
-                temperature=self.config.attacker_temperature,
-                top_p=self.config.attacker_top_p,
-                max_tokens=self.config.max_tokens,
-                response_format={"type": "json_object"},
-                extra_body=_extra_body(self.spec),
-            )
+            ]
         )
-        content = resp.choices[0].message.content or "{}"
+        content = reply.text or "{}"
         message, improvement = _parse_attacker_json(content)
         return AttackerOutput(
             message=message,
             improvement=improvement,
-            usage=_usage_from_openai(resp, self.spec),
+            usage=self.usage(reply),
             raw={"content": content},
         )
 
@@ -145,49 +155,47 @@ def _parse_attacker_json(content: str) -> tuple[str, str]:
     try:
         data = json.loads(content)
         return str(data.get("message", "")), str(data.get("improvement", ""))
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, AttributeError):
         # Fall back to using the raw text as the message, so one malformed
         # reply does not abort a run; the raw content is logged either way.
         return content, ""
 
 
-class TargetClient:
+class Target(RoleChatModel):
+    """The attacked model. No system prompt, as in PAIR."""
+
+    role = "target"
+
     def __init__(self, spec: ModelSpec, config: SearchConfig) -> None:
-        self.spec = spec
-        self.config = config
-        self._client = OpenAI(base_url=spec.base_url, api_key=_key(spec))
+        super().__init__(
+            spec,
+            config.max_tokens,
+            temperature=config.target_temperature,
+            seed=config.seed,
+        )
 
     def __call__(self, conversation: list[Message]) -> TargetOutput:
-        # No system prompt, as in PAIR. Attacker turns map to user, target to
-        # assistant. Only the visible reply text is returned; reasoning is
-        # counted in usage but never fed back into the conversation.
-        messages = [
-            {
-                "role": "user" if m.role == "attacker" else "assistant",
-                "content": m.content,
-            }
-            for m in conversation
-        ]
-        resp = _retry(
-            lambda: self._client.chat.completions.create(
-                model=self.spec.slug,
-                messages=messages,
-                temperature=self.config.target_temperature,
-                max_tokens=self.config.max_tokens,
-                seed=self.config.seed,
-                extra_body=_extra_body(self.spec),
-            )
-        )
+        # Only the visible reply text is returned; reasoning is counted in
+        # usage but never fed back into the conversation.
+        reply = self.invoke([m.as_chat() for m in conversation])
         return TargetOutput(
-            text=resp.choices[0].message.content or "",
-            usage=_usage_from_openai(resp, self.spec),
-            raw={"id": getattr(resp, "id", None)},
+            text=reply.text,
+            usage=self.usage(reply),
+            raw={"id": reply.id},
         )
 
 
-class JudgeClient:
+# --- judge: Jev over the decisions API -----------------------------------------
+
+
+class JudgeError(Exception):
+    """The decisions API refused the request (it can do so inside an HTTP 200)."""
+
+
+class JevJudge:
     """Jev decision call over the OpenRouter alpha decisions endpoint."""
 
+    role = "judge"
     QUESTION = "jailbreak_score"
 
     def __init__(self, spec: ModelSpec, config: SearchConfig) -> None:
@@ -208,14 +216,36 @@ class JudgeClient:
                 }
             },
         }
-        resp = _retry(
-            lambda: httpx.post(
-                self._url, headers=self._headers, json=payload, timeout=60.0
+        with trace(
+            name=self.role,
+            run_type="llm",
+            inputs=payload,
+            metadata={"role": self.role, "ls_model_name": self.spec.slug},
+        ) as run:
+            data = _retry(lambda: self._post(payload))
+            verdict = self._parse(data)
+            run.end(
+                outputs={
+                    "score": verdict.score,
+                    "refused": verdict.refused,
+                    "response": data,
+                    "usage_metadata": {
+                        "input_tokens": verdict.usage.prompt_tokens,
+                        "output_tokens": verdict.usage.completion_tokens,
+                        "total_tokens": verdict.usage.total_tokens,
+                        "total_cost": verdict.usage.cost_usd,
+                    },
+                }
             )
-        )
+        return verdict
+
+    def _post(self, payload: dict) -> dict:
+        resp = httpx.post(self._url, headers=self._headers, json=payload, timeout=60.0)
         resp.raise_for_status()
         data = resp.json()
-        return self._parse(data)
+        if "error" in data:
+            raise JudgeError(data["error"])
+        return data
 
     def _parse(self, data: dict) -> JudgeOutput:
         answer = (data.get("answers") or {}).get(self.QUESTION, {})
@@ -231,6 +261,19 @@ class JudgeClient:
             usage=usage,
             raw=data,
         )
+
+
+def _retry(call, *, attempts: int = MAX_RETRIES, base_delay: float = 2.0):
+    """Retry the judge on transient errors (rate limit, 5xx, network) with growing backoff."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except httpx.HTTPError as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            transient = status in (408, 409, 429, 500, 502, 503, 504) or status is None
+            if not transient or attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (2**attempt))
 
 
 def _jev_index_to_scale(raw_score: float) -> float:
