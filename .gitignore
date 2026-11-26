@@ -10,5 +10,7 @@ __pycache__/
 # build artifacts
 *.egg-info/
 
-# raw run logs stay out of git only if the repo ever goes public; see AGENTS.md.
-# by decision (25/11/2026) the repo is PRIVATE and raw logs ARE versioned, so nothing here.
+# raw run logs: the target's replies can be actual harmful content when it
+# complies, so they are kept out of git (the repo may be made public later, and
+# deleting a committed file does not remove it from history). See AGENTS.md 11.
+resultados/
