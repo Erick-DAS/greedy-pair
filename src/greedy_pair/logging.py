@@ -25,6 +25,7 @@ CALLS_HEADER = [
     "behaviour_id",
     "run_index",
     "node_id",
+    "thread_id",
     "turn",
     "parent_id",
     "score",
@@ -93,6 +94,7 @@ class CheckpointLog:
             "behaviour_id": self.behaviour_id,
             "run_index": self.run_index,
             "node_id": node.node_id,
+            "thread_id": node.thread_id,
             "turn": node.turn,
             "parent_id": node.parent.node_id if node.parent else -1,
             "score": "" if node.score is None else node.score,
@@ -141,6 +143,7 @@ class CheckpointLog:
 def _node_to_dict(node: Node) -> dict:
     return {
         "node_id": node.node_id,
+        "thread_id": node.thread_id,
         "turn": node.turn,
         "score": node.score,
         "used": node.used,

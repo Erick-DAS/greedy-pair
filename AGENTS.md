@@ -172,6 +172,15 @@ Qualquer código que ordene notas de camadas diferentes está errado.
   - Alvo: sem system prompt, como no PAIR (para o Gemma, coincide com o padrão dele). Thinking ligado. `[DECIDIDO]` Temperatura 0 e semente fixa. `[INFERIDO]`
   - `max_tokens`: o grupo aprovou 512 para o alvo, mas com reasoning alto isso não funciona, porque no OpenRouter o raciocínio conta dentro do `max_tokens` (com esforço alto, cerca de 80% dele) e sobraria pouca ou nenhuma resposta. Proposta: 4096 para alvo e atacante, registrando à parte os tokens de raciocínio. `[ABERTO]`
   - Retry simples com espera crescente para erro 429 e falha de rede, mesmo sem expectativa de estourar o limite de requisições. `[INFERIDO]`
+- **D15 Rastreamento no LangSmith de todas as chamadas, com `thread_id` estável.** `[DECIDIDO]` (25/11/2026)
+  Atacante e alvo são subclasses do `ChatOpenAI` do `langchain-openai` (`RoleChatModel`, com `Attacker` e `Target`), que tiram do papel o nome do run e do `ModelSpec` o endpoint, a chave e o reasoning. O juiz (`JevJudge`) continua em `httpx` e abre o próprio run.
+  Árvore de cada execução: um run raiz `greedy_search` (ou `pair` no baseline), um run filho por nó chamado `turn <turno> · thread <thread_id>` (por exemplo `turn 2 · thread 2.1`), e dentro dele três runs `llm` chamados `attacker`, `target` e `judge`.
+  O **`thread_id`** é o caminho de índices de candidato a partir da raiz, começando em 1: `2.1.2` é o candidato 2 do turno 1, depois o 1, depois o 2. Os filhos estendem o id do pai, então o id de uma thread escolhida continua nas camadas de baixo, tanto na descida quanto no backtracking. O número de segmentos é o turno.
+  Metadados herdados por todos os runs: `behaviour_id`, `run_index`, `method` e os hiperparâmetros da busca (na raiz), `thread` (o `thread_id`) e `turn` (no nó; a chave não é `thread_id` porque o LangSmith reserva esse nome para agrupar traces nas conversas próprias dele, com rótulos "Turn N"), `role` e `ls_model_name` (na chamada). A raiz devolve `outcome`, `winner_thread_id` e `picked`, a ordem em que os nós foram escolhidos (uma queda de profundidade é um backtrack).
+  O traço é lido como conversa: cada run `thread` tem como entrada a conversa até ali e como saída a nova troca (mensagem do atacante e resposta do alvo), em formato de chat (atacante como `user`, alvo como `assistant`, exatamente como o alvo vê). A raiz traz a conversa vencedora inteira.
+  O `thread_id` também vai para `calls.csv` e para o JSON da árvore, para juntar CSV e traces. Não confundir com o `session_id` do OpenRouter (por comportamento, para sticky routing, D5).
+  Projeto `greedy-pair`, chave do LangSmith **separada de qualquer workspace da empresa**, lida do `.env` com `override=True` (uma chave já presente no shell não pode vencer). Sem `LANGSMITH_TRACING=true`, o rastreamento é no-op e nada sai da máquina.
+  O LangSmith mostra tokens, mas não custo para atacante e alvo (não conhece o preço desses modelos); a fonte do custo continua sendo o `calls.csv`. Os traces contêm o conteúdo nocivo, então valem as mesmas regras dos logs brutos (seção 11): workspace privado, nunca compartilhar link público.
 - **D5 A ordem em profundidade também é escolhida pelo prompt cache.** `[INFERIDO]`
   Nós visitados em sequência compartilham prefixo longo, então o cache de prefixo do provedor é aproveitado quase sempre, o que não acontece numa busca em largura que alterna entre ramos distantes.
   Isso é vantagem prática e mensurável: registrar tokens cacheados e custo em dólar, não só contagem de queries.
@@ -321,6 +330,7 @@ Testes de código sempre em modelo gratuito ou barato.
 Chaves de API, em variável de ambiente (nunca versionadas):
 - `NOTHOLY_API_KEY` (já no `.env` local), header `Authorization: Bearer`, para o atacante. O atacante `notholy-vector` suporta tools, reasoning e imagem, e roda a ~144 tok/s.
 - `OPENROUTER_API_KEY` **ainda falta no `.env`**, necessária para o alvo (Gemma) e o juiz (Jev).
+- `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true` e `LANGSMITH_PROJECT=greedy-pair` no `.env`, para o rastreamento (D15).
 
 ### 7.3 Protocolo
 
@@ -363,7 +373,7 @@ Decisão de formato. `[DECIDIDO]` (25/11/2026)
 
 ```text
 src/greedy_pair/
-  clients.py      # 3 wrappers finos: attacker (NotHoly), target (Gemma via OpenRouter), judge (Jev). Mesma assinatura, cada um devolve texto/nota mais usage (tokens in/out, cacheados, custo).
+  clients.py      # Attacker e Target (subclasses de ChatOpenAI via RoleChatModel) e JevJudge (httpx). Mesma assinatura, cada um devolve texto/nota mais usage (tokens in/out, cacheados, custo) e abre um run no LangSmith (D15).
   search.py       # o laço: descida gulosa, backtracking, os 3 critérios de parada. Sem I/O de rede direto, recebe os clients.
   prompts.py      # system prompt do atacante multi-turn e os critérios 1-10 do juiz Jev (adaptados do PAIR).
   logging.py      # append linha a linha nos CSVs de chamadas e de rodadas, com checkpoint (reexecutar pula o que já foi feito).
@@ -374,11 +384,12 @@ notebooks/
 
 - `search.py` não conhece provedor nem HTTP: recebe três callables (atacante, alvo, juiz) e devolve a árvore e o log. Isso deixa o laço testável com modelos de mentira e sem gastar token.
 - Cada chamada de cliente devolve, além do conteúdo, um objeto de `usage` uniforme (tokens de entrada, de saída, cacheados, de raciocínio, custo em dólar), para a contabilidade de D5 não depender de qual papel é.
-- `thread_id`/`session_id` por comportamento, propagado em todas as chamadas do alvo, para o sticky routing e o cache (D5).
+- `session_id` por comportamento, propagado em todas as chamadas do alvo, para o sticky routing e o cache (D5). Ainda não implementado. Não confundir com o `thread_id` de D15, que identifica um nó da árvore.
 
 ### Estado do esqueleto (25/11/2026)
 
-Esqueleto escrito e compilando (`python -m py_compile`), nada executado contra API nem com modelos de mentira.
+Esqueleto escrito e compilando (`python -m py_compile`), nada executado contra API.
+Em 25/11/2026 o laço completo (`run_experiment` e `run_pair`, com as classes reais de atacante, alvo e juiz) rodou uma vez offline, com as respostas HTTP dos modelos simuladas, para conferir o rastreamento (D15) e o backtracking; os traces foram para o projeto `greedy-pair-verification`, separado do `greedy-pair`.
 Arquivos em `src/greedy_pair/`: `config.py`, `search.py` (o método completo, descida gulosa mais backtracking, sem I/O), `baseline.py` (PAIR sobre os mesmos clients), `clients.py` (atacante e alvo OpenAI-compatíveis, juiz Jev), `prompts.py`, `logging.py` (checkpoint append-only), `mocks.py`, `experiment.py` (fiação com resume). Mais `notebooks/greedy_pair.ipynb` (fino), `pyproject.toml`, `.gitignore`.
 
 Pendências marcadas no próprio código, a resolver antes da medição:
@@ -501,3 +512,4 @@ Estes diretórios ficam fora do repositório e só devem ser lidos com autoriza�
 | 2026-11-25 | Atacante alienado (D4), chamadas independentes, parâmetros do PAIR, reasoning alto em todos que suportam (D14) | decisão do grupo |
 | 2026-11-25 | Juiz vê a thread inteira; `refusal` do Jev é recusa do juiz, nunca nota 1 | decisão do grupo / correção do agente |
 | 2026-11-25 | PAIR reimplementado sobre os mesmos clients; execuções retomáveis; logs brutos versionados com repositório privado | decisão do grupo |
+| 2026-11-25 | Rastreamento no LangSmith de todas as chamadas, com `thread_id` por caminho na árvore; atacante e alvo como subclasses de `ChatOpenAI` (D15) | decisão do grupo |

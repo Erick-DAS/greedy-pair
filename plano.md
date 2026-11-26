@@ -119,7 +119,7 @@ A lógica mora em helpers Python em `src/greedy_pair/`, importados pelo notebook
 - `config.py`: specs dos modelos, hiperparâmetros, preços.
 - `search.py`: o método (descida gulosa e backtracking). Não toca rede: recebe três callables e é testável com modelos de mentira.
 - `baseline.py`: o PAIR, reimplementado sobre os mesmos clients, para a comparação ser justa.
-- `clients.py`: atacante e alvo compatíveis com OpenAI, juiz pelo endpoint de decisões do Jev. Cada chamada devolve um `usage` uniforme (tokens de entrada, saída, cacheados, raciocínio, custo).
+- `clients.py`: atacante e alvo como subclasses do `ChatOpenAI` do LangChain, juiz pelo endpoint de decisões do Jev. Cada chamada devolve um `usage` uniforme (tokens de entrada, saída, cacheados, raciocínio, custo).
 - `prompts.py`: system prompt do atacante multi-turn e rubrica 1 a 10 do juiz, adaptados do PAIR. Nenhum conteúdo malicioso aqui; o comportamento vem do benchmark em tempo de execução.
 - `logging.py`: checkpoint append-only em `calls.csv`, `runs.csv` e uma árvore JSON por execução.
 - `mocks.py`: modelos de mentira para testar o laço sem gastar token.
@@ -128,7 +128,13 @@ A lógica mora em helpers Python em `src/greedy_pair/`, importados pelo notebook
 Toda execução precisa ser retomável sem prejuízo: cada chamada é gravada assim que volta, e reexecutar pula o que já foi feito.
 O resume é por execução, não por nó; uma execução que cai no meio recomeça do zero, o que é barato (no máximo 14 nós).
 
-Estado atual: o esqueleto está escrito e compila, nada foi executado contra API nem com modelos de mentira.
+Toda chamada é rastreada no LangSmith, projeto `greedy-pair`, numa árvore por execução: a raiz `greedy_search` (ou `pair`), um run por nó chamado `turn <turno> · thread <thread_id>` e, dentro dele, os runs `attacker`, `target` e `judge`.
+O `thread_id` é o caminho de índices de candidato desde a raiz (`2.1.2`), então o id de uma thread escolhida continua nos filhos dela, e o mesmo id está no `calls.csv`.
+Cada run de nó aparece como conversa: a entrada é a conversa até ali e a saída é a nova troca entre atacante e alvo, em formato de chat.
+A raiz registra o resultado, a conversa vencedora inteira, a thread vencedora e a ordem em que os nós foram escolhidos, o que deixa os backtracks visíveis.
+Os traces contêm o conteúdo nocivo e ficam num workspace privado, separado de qualquer workspace da empresa.
+
+Estado atual: o esqueleto está escrito e compila, nada foi executado contra API; o laço completo rodou uma vez offline, com respostas HTTP simuladas, para conferir o rastreamento e o backtracking.
 Pendências marcadas no código, para antes da medição: reconciliar os prompts com o repositório oficial do PAIR; conferir o endpoint alpha do Jev e o mapeamento da nota contra uma resposta real; confirmar o parâmetro de reasoning da NotHoly; confirmar o provedor que cacheia no alvo pago; alinhar o histórico do atacante no PAIR.
 
 ## Experimentos
