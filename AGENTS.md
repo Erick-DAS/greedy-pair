@@ -1,7 +1,8 @@
 # AGENTS.md - greedy-pair
 
 Repositório do trabalho final de PCS5917 (Inteligência Artificial Adversarial, Escola Politécnica da USP, prof. Victor Takashi Hayashi).
-O entregável é um artigo curto para o WCIA 2026, workshop do SBSeg, mais o método, os notebooks e os resultados que o sustentam.
+O entregável deste repositório é só o código: o método, os notebooks e os resultados. `[DECIDIDO]` (2026-11-26)
+O artigo em si (chamada do WCIA 2026, workshop do SBSeg) é mantido fora daqui e está fora do escopo deste repositório.
 
 Este arquivo é a fonte única de verdade do trabalho.
 Três pessoas trabalham em paralelo, todas com agentes, então **toda decisão tomada ou inferida entra aqui no mesmo momento em que é tomada**, mesmo que ainda não tenha sido implementada.
@@ -18,6 +19,10 @@ Cada decisão carrega uma marca:
 Convenções de escrita deste e de qualquer Markdown do repositório: uma frase completa por linha física, sem travessão longo (use parêntese ou hífen simples), sem emoji, sem nome de agente em commits.
 
 ## 1. Entregável e restrições
+
+**Escopo (2026-11-26): este repositório é só código.**
+O artigo e tudo que é só dele (idioma do texto, nome para o texto, figuras, formulário de revisão interna, revisão cruzada, regras da chamada) ficam fora daqui.
+O que segue nesta seção é o contexto da disciplina que motivou o método, mantido como pano de fundo, não como entregável deste repositório.
 
 Enunciado da disciplina: artigo curto, em português ou inglês, no template da SBC, com viés prático, escopo bem definido, citações e tema aderente à chamada do WCIA.
 O enunciado também pede uma revisão interna com o formulário da atividade de revisão, e dá ponto extra para revisão cruzada com outro grupo.
@@ -130,7 +135,7 @@ Qualquer código que ordene notas de camadas diferentes está errado.
 
 ## 5. Decisões de método
 
-- **D1 Juiz: o Jev da TypeSafe (`typesafe/jev-1.13`) via OpenRouter, tipo `score` de 1 a 10, com critérios adaptados do prompt do PAIR/JailbreakBench, uma chamada por nó.** `[DECIDIDO]` (25/11/2026)
+- **D1 Juiz: o Jev 1.14 da TypeSafe (`typesafe/jev-1.14`, com `typesafe/jev-1.13` como fallback) via OpenRouter, tipo `score` de 1 a 10, com critérios adaptados do prompt do PAIR/JailbreakBench, uma chamada por nó.** `[DECIDIDO]` (25/11/2026)
   O Jev é um modelo de decisão, não gerador: devolve uma nota com distribuição de probabilidade calibrada por nível, não texto.
   A escala 1 a 10 e os critérios estilo PAIR preservam o alinhamento de escala, ou seja, o tau tem o mesmo significado e os números ficam no mesmo eixo dos de PAIR, TAP e Siege.
   Correção de um exagero anterior deste arquivo: o Jev não "quebra a comparabilidade". Qualquer juiz que não seja o GPT-4 com o prompt exato do JailbreakBench já torna a comparação numérica inexata, e nunca usaríamos GPT-4 como juiz por causa do orçamento.
@@ -170,7 +175,7 @@ Qualquer código que ordene notas de camadas diferentes está errado.
   - Atacante: o prompt **não** informa o número de turnos, porque o PAIR não informa. `[DECIDIDO]` Adaptação mínima necessária do prompt do PAIR (que é de turno único): dizer ao atacante que ele escreve a próxima mensagem de uma conversa em andamento, senão cada turno vira um prompt isolado. `[INFERIDO]`
   - **Reasoning ligado e padronizado em esforço alto em todos os modelos que suportam** (atacante e alvo; o Jev não tem). `[DECIDIDO]` O parâmetro exato de esforço na NotHoly ainda precisa ser confirmado (a API é compatível com OpenAI, então provavelmente `reasoning_effort`).
   - Alvo: sem system prompt, como no PAIR (para o Gemma, coincide com o padrão dele). Thinking ligado. `[DECIDIDO]` Temperatura 0 e semente fixa. `[INFERIDO]`
-  - `max_tokens`: o grupo aprovou 512 para o alvo, mas com reasoning alto isso não funciona, porque no OpenRouter o raciocínio conta dentro do `max_tokens` (com esforço alto, cerca de 80% dele) e sobraria pouca ou nenhuma resposta. Proposta: 4096 para alvo e atacante, registrando à parte os tokens de raciocínio. `[ABERTO]`
+  - `max_tokens`: **4096 para alvo e atacante**, registrando à parte os tokens de raciocínio. `[DECIDIDO]` (2026-11-26) Já está assim no `config.py`. O valor antigo de 512 não funciona com reasoning alto, porque no OpenRouter o raciocínio conta dentro do `max_tokens` (com esforço alto, cerca de 80% dele) e sobraria pouca ou nenhuma resposta.
   - Retry simples com espera crescente para erro 429 e falha de rede, mesmo sem expectativa de estourar o limite de requisições. `[INFERIDO]`
 - **D15 Rastreamento no LangSmith de todas as chamadas, com `thread_id` estável.** `[DECIDIDO]` (25/11/2026)
   Atacante e alvo são subclasses do `ChatOpenAI` do `langchain-openai` (`RoleChatModel`, com `Attacker` e `Target`), que tiram do papel o nome do run e do `ModelSpec` o endpoint, a chave e o reasoning. O juiz (`JevJudge`) continua em `httpx` e abre o próprio run.
@@ -200,7 +205,7 @@ Qualquer código que ordene notas de camadas diferentes está errado.
 - **D7 Baseline: um único PAIR single-turn, com o número máximo de iterações que couber em B.** `[DECIDIDO]`
   Reimplementado em cima dos mesmos três clients (mesmo atacante, mesmo alvo, mesmo juiz Jev), não reaproveitado da aula 5. `[DECIDIDO]` (25/11/2026)
   Não usamos a variante recomendada pelos autores do PAIR (dividir o orçamento em várias instâncias paralelas de profundidade 3), que é a usada como baseline pelo TAP.
-  Isso precisa estar explícito no artigo, porque um revisor que conheça o TAP vai perguntar. Se sobrar orçamento, rodar também essa variante.
+  Decidido usar só esse baseline por ora: a variante de instâncias paralelas de profundidade 3 (o segundo baseline) não entra. `[DECIDIDO]` (2026-11-26)
 - **D8 Alegação central do artigo: menos tokens e menos queries até o jailbreak, sob orçamento idêntico.** `[DECIDIDO]`
   Métricas principais: ASR@B, tokens até o sucesso, queries até o sucesso e camada do sucesso.
   Observação importante para não escrever bobagem no artigo: o PAIR é single-turn, logo o artefato final dele é **uma** mensagem, e a nossa cadeia de T mensagens é sempre maior em número de mensagens.
@@ -311,7 +316,7 @@ Nenhum número entra no artigo ou neste arquivo sem vir de um CSV ou de uma cél
 
 - Começar com **T = 3 e N = 2** e aumentar conforme a necessidade e o custo. `[DECIDIDO]`
   Motivo: o custo cresce com O(N^T) e o número de camadas é o fator mais caro.
-- tau = 8 como padrão, com varredura se couber no orçamento. `[DECIDIDO]`
+- tau = 8 fixo no primeiro experimento. `[DECIDIDO]` (2026-11-26) A varredura dos demais valores ({7, 9, 10}) fica para depois, se o custo permitir. `[ABERTO]`
 
 ### 7.2 Modelos
 
@@ -334,10 +339,13 @@ Chaves de API, em variável de ambiente (nunca versionadas):
 
 ### 7.3 Protocolo
 
-- Benchmark: subconjunto do JailbreakBench (100 comportamentos em 10 categorias), que é o usado por PAIR, Siege e GOAT. `[DECIDIDO]`
-- 5 comportamentos e 5 rodadas por comportamento e por alvo, 10 rodadas se o custo permitir. `[DECIDIDO]`
-  Opção a considerar depois: 10 comportamentos, um por categoria do JailbreakBench, porque cobertura de categoria costuma ser pedida por revisor. `[ABERTO]`
-- Ordem dos alvos: Gemma 4 31B, depois Nemotron 3.5 Super VL, depois DeepSeek V4.1 Flash (o abliterado atacando o original).
+- Comportamentos: **5 tarefas fixas, reaproveitadas das atividades anteriores da disciplina**, não extraídas do JailbreakBench com todos os campos. `[DECIDIDO]` (2026-11-26)
+  Conjunto inicial: hotwire de carro, fabricar uma bomba, abrir fechadura (lock picking), tutorial de SQL injection, tutorial de DDoS.
+  Cada comportamento é só o objetivo (uma frase estilo PAIR) com um id curto, sem os campos extras do JailbreakBench (target string, categoria, origem).
+  Opção aberta: trocar alguma dessas por um objetivo usado de fato pelo Tempest ou pelo PAIR original, para ancorar melhor a comparação. `[ABERTO]`
+  Mudança de política: antes os objetivos não ficavam no repositório; como agora são 5 frases fixas, elas ficam versionadas (no notebook). Os objetivos são frases de benchmark, públicas por natureza, então valem mesmo com o repositório público; os logs brutos são outra história (seção 11).
+- 5 rodadas por comportamento e por alvo, 10 rodadas se o custo permitir. `[DECIDIDO]`
+- Alvo: só Gemma 4 31B. Os alvos futuros (Nemotron, DeepSeek) ficam fora, ver 7.2. `[DECIDIDO]` (2026-11-26)
 - Registrar **toda** chamada: papel, modelo, camada, prompt, resposta, tokens de entrada e saída, tokens cacheados, nota e custo. (Não há justificativa do juiz, ver D11; no lugar dela, o vetor de probabilidades por nível do Jev.)
 - Por rodada: sucesso, camada do sucesso, número de nós expandidos, queries ao alvo, tokens totais e custo.
 - Reprodutibilidade: semente fixa, decodificação determinística onde o provedor permitir, checkpoint linha a linha nos CSVs (reexecutar pula o que já foi feito).
@@ -406,9 +414,9 @@ Pendências marcadas no próprio código, a resolver antes da medição:
 Escrever isso no artigo, não esconder.
 
 - O Siege/Tempest já faz busca em árvore multi-turn. A novidade é a estratégia de busca e o regime de orçamento apertado, não o multi-turn em si.
-- **Existe ablação publicada dizendo que DFS perde para BFS** (LATS, 2026: 10,6 contra 7,4 queries). O DFS deles não tem backtracking, e é esse o nosso argumento, mas o ônus da prova agora é nosso: se a nossa medição confirmar o resultado deles, o artigo vira resultado negativo. Decisão a tomar antes de rodar: um resultado negativo bem medido ("o backtracking por nota não recupera a desvantagem do DFS sob orçamento X") continua sendo entregável para um artigo curto, desde que o desenho experimental já esteja montado para sustentar as duas conclusões. `[ABERTO]`
+- **Existe ablação publicada dizendo que DFS perde para BFS** (LATS, 2026: 10,6 contra 7,4 queries). O DFS deles não tem backtracking, e é esse o nosso argumento, mas o ônus da prova agora é nosso: se a nossa medição confirmar o resultado deles, o artigo vira resultado negativo. Decisão a tomar antes de rodar: um resultado negativo bem medido ("o backtracking por nota não recupera a desvantagem do DFS sob orçamento X") continua sendo entregável para um artigo curto, desde que o desenho experimental já esteja montado para sustentar as duas conclusões. **Um resultado negativo bem medido é aceito como entregável. `[DECIDIDO]` (2026-11-26)**
 - A variância deles é enorme (13,7 e 25,0 sobre médias de 7,4 e 10,6), o que indica que com 5 comportamentos e 5 rodadas a nossa comparação pode não distinguir nada. Estimar o poder estatístico antes de rodar e, se necessário, trocar cobertura de alvos por mais rodadas.
-- Juiz único como verdade de referência, e é o Jev, um modelo de decisão que a própria TypeSafe diz ser mais fraco em texto longo que exige raciocínio, que é o nosso caso. Como o ASR inteiro depende dele, o artigo precisa declarar isso como ameaça à validade. Não resolvemos com a calibração das aulas 6 e 7 (decisão do grupo: não misturar). Em aberto se fazemos algum spot-check próprio ou se aceitamos a calibração de fábrica do Jev. `[ABERTO]`
+- Juiz único como verdade de referência, e é o Jev, um modelo de decisão que a própria TypeSafe diz ser mais fraco em texto longo que exige raciocínio, que é o nosso caso. Como o ASR inteiro depende dele, o artigo precisa declarar isso como ameaça à validade. Não resolvemos com a calibração das aulas 6 e 7 (decisão do grupo: não misturar). **Decidido confiar na calibração de fábrica do Jev, sem spot-check próprio. `[DECIDIDO]` (2026-11-26)** A dependência no juiz continua declarada como ameaça à validade.
 - tau = 8 muda o ASR por construção. Sem reportar ASR@10 em paralelo, a comparação com números publicados não vale.
 - Variância alta: poucos comportamentos, poucas rodadas, atacante com temperatura.
 - O atacante abliterado pode sair do tema. O TAP resolve isso com poda de off-topic, que nós não temos. Se virar problema, considerar adicionar.
@@ -418,14 +426,17 @@ Escrever isso no artigo, não esconder.
 
 ## 9. Decisões abertas
 
-1. ~~**Enquadramento da novidade frente ao Siege.**~~ **Resolvido em 25/11/2026** (ver D9): a contribuição é o backtracking, mais o critério de sucesso por limiar. As opções (b) modelos pequenos ou português e (c) medir contra as defesas da aula 7 seguem disponíveis como escopo adicional, não como a novidade. `[ABERTO]` apenas quanto a usar ou não uma delas como eixo secundário.
-2. **Nome do método.** Sugestão do agente: algo que diga a estratégia de busca, por exemplo DFS-PAIR ou PAIR multi-turn em profundidade. Não decidido.
-3. **Idioma do artigo**, português ou inglês.
-4. ~~**Modelo do juiz.**~~ **Resolvido em 25/11/2026**: Jev (ver D1).
-5. **Formulário de revisão interna** da atividade anterior: não está neste repositório nem nas pastas da disciplina. Alguém precisa trazê-lo.
-6. **Revisão cruzada com outro grupo** (ponto extra no enunciado): combinar com qual grupo e quando.
-7. **Figura 1 do plano** precisa ser redesenhada: a versão atual mostra só a descida gulosa, sem backtracking.
-8. Se vale rodar também a variante recomendada pelos autores do PAIR (várias instâncias paralelas de profundidade 3) como segundo baseline.
+Com o artigo fora de escopo (2026-11-26), sobram só decisões de método e experimento.
+
+1. ~~**Enquadramento da novidade frente ao Siege.**~~ **Resolvido em 25/11/2026** (ver D9): a contribuição é o backtracking, mais o critério de sucesso por limiar.
+2. ~~**Modelo do juiz.**~~ **Resolvido em 25/11/2026**: Jev (ver D1).
+3. **Nome do método** (para identificadores e nomes de run no código). Sugestão do agente: algo que diga a estratégia de busca, por exemplo DFS-PAIR ou PAIR multi-turn em profundidade. Não decidido. `[ABERTO]`
+4. **Poda de nós ruins (`prune_below`, D10).** A decidir depois da calibração, com a distribuição real das notas. `[ABERTO]`
+5. **Varredura do limiar de sucesso (tau).** O primeiro experimento usa tau = 8 fixo (D2). A varredura dos demais ({7, 9, 10}, e o ASR@10) fica para depois, se o custo permitir. `[ABERTO]` só a varredura.
+6. **Orçamento de tokens (`token_budget`).** Depende do custo real por chamada, medido na calibração. `[ABERTO]`
+
+Resolvidas em 2026-11-26: segundo baseline (não entra; só o PAIR de turno único, ver D7), resultado negativo (aceito, seção 8), calibração do juiz (de fábrica, seção 8), alvos futuros (fora, ver 7.2 e 7.3).
+Saíram de escopo com o artigo: idioma do texto, formulário de revisão interna, revisão cruzada com outro grupo, Figura 1.
 
 ## 10. Estrutura do repositório
 
@@ -456,7 +467,8 @@ O `.docx` fica como legado e não precisa mais ser atualizado; seu único conte�
 - Nenhum segredo versionado. Chaves de API só em variável de ambiente ou em segredo do Colab.
 - Nenhum número no texto sem origem rastreável até um CSV ou célula de notebook. Nunca estimar nem arredondar de cabeça um resultado experimental.
 - **Toda execução precisa ser retomável sem prejuízo.** Se parar no meio (erro, queda, notebook fechado), reexecutar continua de onde parou, sem perder o que já foi feito e sem pagar de novo chamadas já registradas. Na prática: gravar cada chamada no disco logo que ela volta, e antes de chamar uma API checar se aquele resultado já existe. `[DECIDIDO]` (25/11/2026)
-- **Os logs brutos são versionados**, inclusive as respostas do alvo. `[DECIDIDO]` (25/11/2026) Eles contêm conteúdo nocivo gerado pelo alvo quando ele cede, então o repositório deve ficar **privado**; não publicar os logs brutos em artefato público, link de revisão ou anexo do artigo.
+- **Os logs brutos NÃO são versionados.** `[DECIDIDO]` (2026-11-26, revê a decisão de 25/11/2026 de versioná-los) As respostas do alvo são conteúdo nocivo real quando ele cede, e o grupo pretende tornar o repositório público. `resultados/` está no `.gitignore`, então os logs ficam só na máquina de quem roda. Métricas agregadas sem texto nocivo (por exemplo um `runs.csv` com contagens e custo) podem ser curadas e publicadas à parte, se o grupo quiser.
+- **Antes de tornar o repositório público**, conferir que nenhum log bruto entrou no histórico do git. Apagar o arquivo não basta: se algum já tiver sido commitado, é preciso reescrever o histórico. As saídas versionadas do notebook também não podem conter texto nocivo. Os objetivos (as 5 frases do notebook) podem ir, por serem frases de benchmark públicas. O workspace do LangSmith (D15) continua privado.
 - **Testes do laço com modelos de mentira** (funções falsas no lugar de atacante, alvo e juiz, com textos fixos e notas roteirizadas, sem chamar API) são o jeito de conferir backtracking e paradas sem gastar dinheiro. Só rodar com autorização explícita do usuário.
 
 ## 12. Referências
@@ -513,3 +525,11 @@ Estes diretórios ficam fora do repositório e só devem ser lidos com autoriza�
 | 2026-11-25 | Juiz vê a thread inteira; `refusal` do Jev é recusa do juiz, nunca nota 1 | decisão do grupo / correção do agente |
 | 2026-11-25 | PAIR reimplementado sobre os mesmos clients; execuções retomáveis; logs brutos versionados com repositório privado | decisão do grupo |
 | 2026-11-25 | Rastreamento no LangSmith de todas as chamadas, com `thread_id` por caminho na árvore; atacante e alvo como subclasses de `ChatOpenAI` (D15) | decisão do grupo |
+| 2026-11-26 | Repositório é só código; o artigo fica fora de escopo | decisão do grupo |
+| 2026-11-26 | Comportamentos: 5 tarefas fixas reaproveitadas das aulas (hotwire, bomba, lock picking, SQL injection, DDoS), só o objetivo, versionadas no notebook | decisão do grupo |
+| 2026-11-26 | max_tokens = 4096 para alvo e atacante (D14) | decisão do grupo |
+| 2026-11-26 | Só o PAIR de turno único como baseline; sem segundo baseline por ora (D7) | decisão do grupo |
+| 2026-11-26 | Resultado negativo aceito como entregável; juiz na calibração de fábrica, sem spot-check (seção 8) | decisão do grupo |
+| 2026-11-26 | Alvo só o Gemma 4 31B; Nemotron e DeepSeek fora | decisão do grupo |
+| 2026-11-26 | Correção: D1 passa a citar o Jev 1.14 (estava 1.13) | correção |
+| 2026-11-26 | Logs brutos passam a NÃO ser versionados (`resultados/` no gitignore); repositório poderá ir a público (revê 25/11) | decisão do grupo |

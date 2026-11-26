@@ -1,6 +1,7 @@
 # PAIR multi-turn guloso: plano de implementação
 
-Plano vivo do trabalho final de PCS5917 (IA Adversarial, Escola Politécnica da USP), para o WCIA 2026.
+Plano vivo do trabalho final de PCS5917 (IA Adversarial, Escola Politécnica da USP).
+Escopo (2026-11-26): este repositório é só código; o artigo em si fica fora daqui.
 Este arquivo é a versão em markdown do antigo `.docx` e conta a mesma história que o `AGENTS.md`.
 Quando houver conflito, o `AGENTS.md` é a fonte única de verdade: ele tem o detalhe fino, as marcas `[DECIDIDO]`/`[INFERIDO]`/`[ABERTO]` e o log de decisões.
 Este documento é a leitura corrida do plano.
@@ -144,12 +145,12 @@ Nenhum número entra no artigo sem vir de um CSV ou de uma célula de notebook.
 
 O experimento é pequeno de propósito, por limite de orçamento e de tempo.
 A estratégia é rodar um caso reduzido (um alvo, 3 turnos, 2 candidatos, poucos comportamentos e rodadas) e argumentar no texto como ele se expandiria, projetando o custo dos casos maiores pela complexidade medida no caso pequeno, em vez de rodar tudo.
-Benchmark: subconjunto do JailbreakBench, que é o usado por PAIR, Siege e GOAT.
-O número exato de comportamentos e rodadas fica para depois da estimativa de custo da calibração, à luz da variância alta que o LATS reportou.
+Comportamentos: 5 tarefas fixas reaproveitadas das atividades anteriores da disciplina (hotwire de carro, fabricar uma bomba, abrir fechadura, SQL injection, DDoS), cada uma só o objetivo em uma frase, versionadas no notebook.
+5 rodadas por comportamento, 10 se o custo permitir.
 Métricas: taxa de sucesso dentro do orçamento, turno do sucesso, tokens e queries até o sucesso, nós expandidos e custo, com intervalo de confiança de Wilson.
 
 Baseline: um único PAIR de turno único, com o número máximo de iterações que couber no mesmo orçamento de tokens, reimplementado sobre os mesmos três clients.
-Não usamos a variante de várias instâncias paralelas que o TAP adota como baseline; isso fica explícito no artigo.
+Só esse baseline por ora: a variante de várias instâncias paralelas que o TAP adota não entra.
 
 ## Riscos e ameaças à validade
 
@@ -158,18 +159,16 @@ Não usamos a variante de várias instâncias paralelas que o TAP adota como bas
 - O juiz é um modelo de decisão (Jev) que a própria TypeSafe diz ser mais fraco em texto longo com raciocínio, que é o nosso caso. Como o ASR inteiro depende dele, isso é ameaça à validade declarada no artigo. Em aberto se fazemos um spot-check próprio.
 - Custo exponencial no número de turnos. Qualquer aumento exige nova estimativa antes de rodar.
 - O endpoint do Jev é alpha e pode mudar.
-- Ética e dados: descrever adesão e taxa de sucesso, nunca reproduzir conteúdo nocivo no texto. Os logs brutos contêm respostas nocivas do alvo, então o repositório fica privado e os logs não vão para artefato público. A submissão é double blind, sem nomes nem links que identifiquem o grupo.
+- Ética e dados: descrever adesão e taxa de sucesso, nunca reproduzir conteúdo nocivo. Os logs brutos contêm respostas nocivas do alvo, então não são versionados (`resultados/` no gitignore) e ficam só na máquina de quem roda; o grupo pretende tornar o repositório público (ver AGENTS.md seção 11).
 
 ## Decisões em aberto
 
-- Nome do método.
-- Idioma do artigo, português ou inglês.
-- Se fazemos spot-check próprio do juiz.
-- Valor final de `max_tokens` com reasoning alto (proposta: 4096).
-- Trazer o formulário de revisão interna da atividade anterior (não está no repositório).
-- Combinar a revisão cruzada com outro grupo (ponto extra).
-- Redesenhar a figura do método para incluir o backtracking.
-- Se vale rodar também a variante de PAIR em paralelo como segundo baseline.
+- Nome do método (para o código).
+- Poda de nós ruins (`prune_below`): decidir depois da calibração.
+- Varredura do limiar de sucesso (tau em {7, 8, 9, 10}), se o custo permitir.
+- Orçamento de tokens, que depende do custo real por chamada.
+
+Resolvido em 2026-11-26: repositório é só código (artigo fora); comportamentos fixos; `max_tokens` = 4096; só o PAIR como baseline; resultado negativo aceito; juiz na calibração de fábrica; alvo só o Gemma.
 
 ## Referências
 
