@@ -84,7 +84,7 @@ class SearchConfig:
     """Hyperparameters of the greedy depth-first search with backtracking."""
 
     max_turns: int = 3
-    candidates_per_turn: int = 2
+    candidates_per_turn: int = 3
     success_threshold: float = 8.0
     # Nodes scoring below this are dropped and never expanded or revisited.
     # None disables pruning (the v1 default); see AGENTS.md D10.

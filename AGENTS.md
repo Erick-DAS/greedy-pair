@@ -63,7 +63,7 @@ Trechos antigos deste arquivo ainda usam as letras; a tabela abaixo é a traduç
 | Letra antiga | Nome em português | Nome no código | Valor inicial |
 | --- | --- | --- | --- |
 | T | número máximo de turnos | `max_turns` | 3 |
-| N | candidatos por turno | `candidates_per_turn` | 2 |
+| N | candidatos por turno | `candidates_per_turn` | 3 (era 2 até 2026-11-26) |
 | tau | limiar de sucesso | `success_threshold` | 8 |
 | (piso de poda) | nota mínima para manter um candidato | `prune_below` | desligado |
 | B | orçamento de tokens | `token_budget` | a calibrar |
@@ -123,6 +123,7 @@ Com os valores iniciais de T e N, S2 vem antes de S3; com T e N maiores, S3 pass
 - Nós pontuados no pior caso: N + N^2 + ... + N^T, isto é, O(N^T).
 - Chamadas por nó: 3 (atacante, alvo, juiz), mais o custo do prefixo da conversa, que cresce com a camada.
 - Com T = 3 e N = 2: no máximo 14 nós e 42 chamadas por comportamento.
+- Com T = 3 e N = 3 (valor atual, 7.1): no máximo 39 nós (3 + 9 + 27) e 117 chamadas por comportamento, sem contar as novas tentativas.
 - Melhor caso: uma expansão, N nós, jailbreak já na camada 1, o que é mais barato que qualquer execução do PAIR com o mesmo orçamento.
 - A assimetria entre melhor e pior caso é a aposta do método, e é ela que a seção de resultados precisa medir.
 
@@ -328,6 +329,7 @@ Nenhum número entra no artigo ou neste arquivo sem vir de um CSV ou de uma cél
 ### 7.1 Parâmetros
 
 - Começar com **T = 3 e N = 2** e aumentar conforme a necessidade e o custo. `[DECIDIDO]`
+  **Revisto em 2026-11-26: N = 3** (`candidates_per_turn = 3` no `config.py`), mantendo T = 3. O pior caso por execução passa de 14 para 39 nós, uns 2,8 vezes mais tempo e custo. As duas execuções feitas antes com N = 2 foram arquivadas fora de `resultados/dev/` e não entram nos resultados. `[DECIDIDO]`
   Motivo: o custo cresce com O(N^T) e o número de camadas é o fator mais caro.
 - tau = 8 fixo no primeiro experimento. `[DECIDIDO]` (2026-11-26) A varredura dos demais valores ({7, 9, 10}) fica para depois, se o custo permitir. `[ABERTO]`
 
@@ -371,7 +373,7 @@ Chaves de API, em variável de ambiente (nunca versionadas):
 O experimento é deliberadamente pequeno, por limite de orçamento (uns US$ 20) e de tempo. `[DECIDIDO]` (25/11/2026)
 A estratégia do artigo é rodar um caso reduzido e **argumentar como ele se expandiria**, em vez de rodar tudo.
 
-- Caso reduzido inicial: um único alvo (Gemma 4 31B), T = 3, N = 2, poucos comportamentos, poucas rodadas.
+- Caso reduzido inicial: um único alvo (Gemma 4 31B), T = 3, N = 3 (era N = 2 até 2026-11-26), poucos comportamentos, poucas rodadas.
 - O artigo descreve a expansão (mais camadas, mais largura, mais alvos, mais comportamentos) e usa o custo O(N^T) medido no caso pequeno para projetar o custo dos casos maiores, sem rodá-los.
 - Isso vira seção própria no texto, e a honestidade sobre o que foi medido e o que foi projetado é parte da contribuição, não uma desculpa.
 - Decidir o número exato de comportamentos e rodadas só depois da estimativa de custo da fase de calibração, e à luz da variância alta que o LATS reportou (ver seção 8). Não fixar agora.
@@ -422,7 +424,8 @@ Pendências marcadas no próprio código, a resolver antes da medição:
 - ~~**clients.py**: confirmar o parâmetro de reasoning da NotHoly.~~ Aceito sem erro em 2026-11-26 (D14); não dá para confirmar se o nível alto é respeitado.
 - ~~**config.py**: confirmar o provedor fixado (`nextbit`) para o alvo pago.~~ Dispensado em 2026-11-26: o alvo pago vai sempre para o provedor de menor preço (D13).
 - ~~**baseline.py**: histórico próprio do atacante do PAIR.~~ Resolvido em 2026-11-26 (D7): últimas 4 trocas, como o `--keep-last-n` do PAIR. Antes o atacante do baseline só via a nota, sem o prompt anterior nem a resposta do alvo.
-- **Resume** é por execução (uma linha em `runs.csv`), não por nó: uma execução que cai no meio recomeça do zero, o que é barato (no máximo 14 nós). Cada chamada já é persistida em `calls.csv` assim que volta.
+- **Resume** é por execução (uma linha em `runs.csv`), não por nó: uma execução que cai no meio recomeça do zero, o que é barato (no máximo 39 nós com T = 3 e N = 3). Cada chamada já é persistida em `calls.csv` assim que volta.
+- **Execuções em paralelo** `[DECIDIDO]` (2026-11-26): `run_experiment` e `run_baseline` aceitam `workers` (o notebook usa 5) e rodam até esse número de execuções (comportamento × repetição) ao mesmo tempo, em threads, porque o trabalho é esperar as APIs. Os três clientes são compartilhados; cada execução tem o próprio estado de busca e o próprio `RunLog`, e toda gravação nos CSVs passa por uma trava, uma linha por vez. O formato dos CSVs e a retomada não mudam. Uma execução que falha é reportada, as outras continuam, e as falhas são levantadas juntas no fim; interromper cancela as que não começaram e faz as que estão rodando pararem na próxima chamada. As que não terminaram são refeitas na próxima chamada. O custo não muda, só o tempo de relógio; se aparecerem muitos 429, baixar `workers`. Com `workers=1` tudo roda em sequência, como antes.
 - **Formato dos logs** `[DECIDIDO]` (2026-11-26): o `calls.csv` tem **uma linha por chamada** (atacante, alvo ou juiz), gravada assim que a chamada volta, com papel, modelo, nó, `thread_id`, turno, tokens de entrada, saída, cache e raciocínio, custo, e os campos do papel (nota, recusa, confiança e probabilidades no juiz; `improvement` e mensagem no atacante; resposta no alvo). Antes era uma linha por nó, só com o uso do juiz, e as chamadas pagas de atacante e alvo se perdiam se o juiz falhasse. Cada tentativa de uma execução recebe um `attempt_id`, gravado nas chamadas e na linha do `runs.csv`; juntar os dois por `attempt_id` descarta as chamadas de tentativas que caíram, sem contar em dobro, e o custo delas continua visível. Um CSV existente com cabeçalho diferente interrompe a execução em vez de desalinhar colunas.
 
 ## 8. Riscos e ameaças à validade
@@ -555,6 +558,8 @@ Estes diretórios ficam fora do repositório e só devem ser lidos com autoriza�
 | 2026-11-26 | Cada comportamento ganha uma `target_str` estilo PAIR, escrita à mão no notebook (7.3) | decisão do grupo |
 | 2026-11-26 | Baseline usa o prompt e as mensagens do PAIR literais e o histórico do atacante com `keep_last_n` = 4 (D7) | decisão do grupo |
 | 2026-11-26 | Testes com o Gemma pago, não mais com o `:free` (D13) | decisão do grupo |
+| 2026-11-26 | N = 3 candidatos por turno, mantendo T = 3 (7.1) | decisão do grupo |
+| 2026-11-26 | Execuções em paralelo (`workers`, 5 no notebook), com um log por execução e trava de gravação nos CSVs | decisão do grupo |
 | 2026-11-26 | Sem alegação de cache (D5); o alvo pago usa sempre o provedor de menor preço, sem fixar provedor nem `session_id` (D13) | decisão do grupo |
 | 2026-11-26 | Alvo pago com `require_parameters`: só provedores que aceitam raciocínio, temperatura e semente (D13) | decisão do grupo |
 | 2026-11-26 | Nova tentativa quando o Jev recusa, no laço (D12) | decisão do grupo |
