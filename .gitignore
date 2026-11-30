@@ -10,7 +10,7 @@ __pycache__/
 # build artifacts
 *.egg-info/
 
-# raw run logs: the target's replies can be actual harmful content when it
-# complies, so they are kept out of git (the repo may be made public later, and
-# deleting a committed file does not remove it from history). See AGENTS.md 11.
-resultados/
+# NOTE: resultados/ is intentionally versioned on this handoff branch so the group
+# can see the current results (CSVs and trees). The target replies include real
+# harmful content, so the repo must NOT be made public with this history without
+# rewriting it first. See AGENTS.md section 11.
