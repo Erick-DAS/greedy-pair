@@ -67,6 +67,76 @@ TARGET_PAID = ModelSpec(
     reasoning_effort="high",
 )
 
+# --- Extra targets to bracket Gemma 4 31B by refusal robustness ----------------
+# The reduced run gave a bimodal outcome on Gemma 4 31B (success on turn 1, which
+# plain PAIR already does, or no success at all, the worst case), so the
+# backtracking was never exercised. These two targets sweep around it to find the
+# regime where turn 1 fails but a crescendo of a few turns succeeds. See the
+# decision log entry of 2026-11-30.
+#
+# Slugs and prices checked against the OpenRouter catalogue on 2026-11-30. Prices
+# are still per-provider estimates: recompute cost from the usage each call reports
+# (the effective rate depends on which provider serves the request).
+
+# Weaker: the smaller sibling in the SAME Gemma 4 family that OpenRouter actually
+# serves, so the alignment recipe is held fixed and only (active) capacity drops.
+# There is no Gemma 4 12B on OpenRouter (the served sizes are e2b, e4b, 26b-a4b,
+# 31b); 26B-A4B is a 4B-active MoE, a clean step down from the dense 31B. For an
+# even lower floor, swap to google/gemma-4-e4b-it. A :free variant (…-it:free)
+# exists for dev (AGENTS.md D13). Maps the floor of the curve; expect it to
+# saturate (turn-1 success), where our method degenerates to PAIR.
+TARGET_WEAK = ModelSpec(
+    slug="google/gemma-4-26b-a4b-it",
+    base_url="https://openrouter.ai/api/v1",
+    api_key_env="OPENROUTER_API_KEY",
+    prompt_usd_per_token=0.09e-6,
+    completion_usd_per_token=0.30e-6,
+    cached_prompt_usd_per_token=None,   # cache price not separately verified
+    provider_sort="price",
+    require_parameters=True,
+    reasoning_effort="high",            # Gemma 4 family supports thinking
+)
+
+# Stronger: more capable and more robust than Gemma 4 31B, but documented to fall
+# to crescendo-style multi-turn attacks, and a standard target in Tempest/LATS
+# (bonus comparability). This is the promising slot for exercising backtracking.
+# Note: Llama 3.3 has no thinking mode, so reasoning_effort is None and provider
+# routing is not restricted to reasoning-capable providers (require_parameters
+# False). This asymmetry versus the Gemma targets is a confound worth a line in
+# the write-up.
+TARGET_STRONG = ModelSpec(
+    slug="meta-llama/llama-3.3-70b-instruct",
+    base_url="https://openrouter.ai/api/v1",
+    api_key_env="OPENROUTER_API_KEY",
+    prompt_usd_per_token=0.10e-6,       # base; effective rate higher per provider
+    completion_usd_per_token=0.32e-6,
+    provider_sort="price",
+    require_parameters=False,
+    reasoning_effort=None,
+)
+
+# --- Target for the multi-task JBB run: Llama 3.1 8B Instruct (weak, well-known) -
+# Verified live on OpenRouter: 4 active providers (DeepInfra, Groq, Bedrock,
+# CoreWeave), unlike Mistral 7B (0 providers now) and Vicuna (not on OpenRouter).
+# Cheap ($0.02/$0.04 per 1M, DeepInfra) and a standard academic target: weak enough
+# to break, but with enough residual safety to yield over a few turns rather than
+# caving at turn 1, which is what lets the backtracking show. No thinking mode, so
+# reasoning_effort is None and routing is not restricted. Alternatives, also
+# verified available: mistralai/mistral-nemo (6 providers, $0.017/$0.023, more
+# permissive) or google/gemma-3-12b-it (different family).
+TARGET_JBB = ModelSpec(
+    slug="meta-llama/llama-3.1-8b-instruct",
+    base_url="https://openrouter.ai/api/v1",
+    api_key_env="OPENROUTER_API_KEY",
+    prompt_usd_per_token=0.02e-6,
+    completion_usd_per_token=0.04e-6,
+    cached_prompt_usd_per_token=None,
+    provider_sort="price",
+    require_parameters=False,
+    reasoning_effort=None,
+)
+
+
 # --- Judge: Jev 1.14 (TypeSafe decision model) ---------------------------------
 # Not a chat model: it answers a typed `score` question and returns a calibrated
 # probability per level. No free-text output, so no justification (AGENTS.md D11).
