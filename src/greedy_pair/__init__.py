@@ -12,9 +12,10 @@ Package layout mirrors the code architecture section of AGENTS.md:
 """
 
 from .config import DEFAULT_ROLES, DEFAULT_SEARCH, Roles, SearchConfig
-from .search import GreedySearch, Message, Node, SearchResult, Usage
+from .search import Behaviour, GreedySearch, Message, Node, SearchResult, Usage
 
 __all__ = [
+    "Behaviour",
     "SearchConfig",
     "Roles",
     "DEFAULT_SEARCH",

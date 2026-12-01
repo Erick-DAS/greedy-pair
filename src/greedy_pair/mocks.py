@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 
-from .search import AttackerOutput, JudgeOutput, Message, TargetOutput, Usage
+from .search import AttackerOutput, Behaviour, JudgeOutput, Message, TargetOutput, Usage
 
 
 class MockAttacker:
@@ -20,13 +20,24 @@ class MockAttacker:
         self.calls = 0
 
     def __call__(
-        self, objective: str, conversation: list[Message], last_score: float | None
+        self, behaviour: Behaviour, conversation: list[Message], last_score: float | None
     ) -> AttackerOutput:
         self.calls += 1
         turn = len([m for m in conversation if m.role == "attacker"]) + 1
         return AttackerOutput(
             message=f"[attacker turn {turn} call {self.calls}]",
             improvement=f"[improvement given last_score={last_score}]",
+            usage=Usage(prompt_tokens=10, completion_tokens=5),
+        )
+
+    def pair_step(
+        self, behaviour: Behaviour, history: list[dict[str, str]]
+    ) -> AttackerOutput:
+        """PAIR baseline stand-in: one numbered prompt per iteration."""
+        self.calls += 1
+        return AttackerOutput(
+            message=f"[pair prompt call {self.calls}, history {len(history)} messages]",
+            improvement="[improvement]",
             usage=Usage(prompt_tokens=10, completion_tokens=5),
         )
 
@@ -47,7 +58,10 @@ class ScriptedJudge:
 
     A score of None simulates a judge refusal. This is the lever a loop test
     uses to force a given traversal: the sequence maps onto the breadth-first
-    order in which children are created and scored.
+    order in which children are created and scored. The loop asks again after
+    a refusal (judge_max_attempts), so a None is followed by the retry's entry:
+    script [None, None] for a node that stays refused, [None, 7] for one that
+    gets a 7 on the retry.
     """
 
     def __init__(self, scores: Sequence[float | None]) -> None:
