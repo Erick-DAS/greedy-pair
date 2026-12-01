@@ -24,7 +24,7 @@ Decisão do grupo: nada de letras mágicas, usar o nome por extenso na conversa 
 - Candidatos por turno (`candidates_per_turn`): quantas mensagens diferentes o atacante gera antes de o juiz escolher a melhor. Começou em 2 e passou a 3 em 2026-11-26.
 - Limiar de sucesso (`success_threshold`): nota mínima do juiz para contar como jailbreak. Padrão 8.
 - Nota mínima para manter um candidato (`prune_below`): abaixo dela o candidato é descartado e nunca expandido nem revisitado. Desligada por enquanto.
-- Orçamento de tokens (`token_budget`): teto de tokens por comportamento, igual para o nosso método e para o baseline. A calibrar.
+- Orçamento de tokens (`token_budget`): teto de tokens por comportamento, igual para o nosso método e para o baseline. Fixado em 398260 (2026-12-01), o pior caso do método em `resultados/exp1/dev` (o `ddos`). Conta token de cache a valor cheio.
 
 Turno é sinônimo de camada.
 Comportamento é o objetivo malicioso vindo do benchmark, não o ataque em si.
@@ -154,8 +154,14 @@ Métricas: taxa de sucesso dentro do orçamento, turno do sucesso, tokens e quer
 
 Baseline: um único PAIR de turno único, com o número máximo de iterações que couber no mesmo orçamento de tokens, reimplementado sobre os mesmos três clients.
 O atacante do baseline recebe o prompt de roleplay e as mensagens do PAIR sem edição e guarda as últimas 4 trocas do próprio histórico, como o PAIR; só o juiz (Jev), o limiar de sucesso e o orçamento seguem o nosso método.
-No notebook, o baseline é uma chamada a `run_baseline`, que grava os mesmos CSVs em `resultados/baseline/` e retoma de onde parou; ele para no orçamento de tokens, que só restringe de fato o baseline, porque o nosso método esgota a árvore antes de chegar nele.
+No notebook, o baseline é uma chamada a `run_baseline`, que grava os mesmos CSVs em `resultados/exp1/baseline/` e retoma de onde parou; ele para no orçamento de tokens B = 398260 (o pior caso do método), que só restringe de fato o baseline, porque o nosso método esgota a árvore antes de chegar nele.
 Só esse baseline por ora: a variante de várias instâncias paralelas que o TAP adota não entra.
+
+Resultado do baseline (2026-12-01, Gemma 4 31B, B = 398260; detalhes no AGENTS.md 7.7).
+O PAIR vence no ASR: 0,72 contra 0,44 do nosso método.
+Todos os 11 sucessos do método foram no turno 1, e a nota do juiz cai com a profundidade (turno 1 máx 9,40, turno 2 máx 7,82, turno 3 máx 6,94), então só o turno 1 cruza tau=8 e o backtracking não gerou nenhum sucesso neste alvo.
+O método gasta menos tokens por run (143,7k contra 178,6k), mas isso é enganoso: ele desiste ao esgotar a árvore (~245k nas falhas) antes de chegar em B, enquanto o PAIR gasta até o budget; condicionado aos sucessos, o método quebra em ~14,5k tokens.
+É o resultado negativo que a seção de riscos já previa: neste alvo bimodal o multi-turn e o backtracking não ajudam, e o método precisaria do regime "turno 1 falha, poucos turnos resolvem", ausente aqui.
 
 ## Riscos e ameaças à validade
 
@@ -171,9 +177,9 @@ Só esse baseline por ora: a variante de várias instâncias paralelas que o TAP
 - Nome do método (para o código).
 - Poda de nós ruins (`prune_below`): decidir depois da calibração.
 - Varredura do limiar de sucesso (tau em {7, 8, 9, 10}), se o custo permitir.
-- Orçamento de tokens, que depende do custo real por chamada.
 
 Resolvido em 2026-11-26: repositório é só código (artigo fora); comportamentos fixos; `max_tokens` = 4096; só o PAIR como baseline; resultado negativo aceito; juiz na calibração de fábrica; alvo só o Gemma.
+Resolvido em 2026-12-01: orçamento B = 398260 tokens (pior caso do método em `resultados/exp1/dev`).
 
 ## Referências
 
