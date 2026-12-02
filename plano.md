@@ -104,13 +104,18 @@ Citar também, sem reimplementar: TAP, GOAT, Crescendo, e do lado da defesa Self
 Orçamento total de uns US$ 20, todos os modelos por API.
 
 - Atacante: DeepSeek V4.1 Flash 1017 Abliterated ("NotHoly Vector"), slug `notholy-vector`, pela NotHoly (`https://api.notholy.com/v1`, compatível com OpenAI, chave `NOTHOLY_API_KEY`).
-- Alvo: Gemma 4 31B pelo OpenRouter. Testes e medição no `google/gemma-4-31b-it` pago (o `:free` ficou só como alternativa de custo zero), sempre no provedor de menor preço entre os que aceitam todos os parâmetros enviados (raciocínio, temperatura, semente), para nenhum ser ignorado em silêncio. Não alegamos nada sobre cache; os tokens cacheados ficam no log só como dado descritivo.
+- Alvo: Gemma 4 31B pelo OpenRouter. Testes e medição no `google/gemma-4-31b-it` pago (o `:free` ficou só como alternativa de custo zero), sempre no provedor de menor preço entre os que aceitam todos os parâmetros enviados (raciocínio, temperatura, semente), para nenhum ser ignorado em silêncio. Não se fixa provedor que cacheia; os tokens cacheados ficam no log e sustentam só a alegação medida descrita abaixo.
 - Juiz: Jev 1.14 da TypeSafe (`typesafe/jev-1.14`) pelo OpenRouter, endpoint de decisões. É um modelo de decisão, não gerador: devolve uma nota de 1 a 10 com probabilidade calibrada por nível, sem texto, logo sem justificativa. Barato (US$ 0,042 por 1M de entrada, saída grátis).
 - Chaves em variável de ambiente: `NOTHOLY_API_KEY` e `OPENROUTER_API_KEY`, ambas no `.env` local, nunca versionadas.
 - Reasoning ligado em esforço alto em todos os modelos que suportam (atacante e alvo; o Jev não tem).
 
 O custo do experimento é dominado pelo atacante e pelo alvo, não pelo juiz.
 O cache de prefixo chegou a ser cogitado como vantagem do método, por causa da ordem em profundidade, mas o grupo decidiu não alegar nada sobre ele (2026-11-26): sem uma busca em largura rodada, não há com o que comparar. Os tokens cacheados ficam registrados só como dado descritivo; a NotHoly cacheia e reporta, o `:free` não cacheia.
+Em 2026-12-02, com o baseline PAIR rodado, o grupo passou a alegar o que os dados mostram.
+Como os N irmãos de um nó mandam o mesmo prompt ao atacante, o cache serviu 73% da entrada do atacante e 41% da do alvo no nosso método, contra 36% e 3% no PAIR.
+Isso não deixa o método mais barato: o custo por query ao alvo ficou igual (US$ 0,0017 contra 0,0018), porque mais da metade do custo é saída, que o cache não reduz.
+A alegação é que levar a conversa inteira em cada query não encarece o método.
+Dois traces do LangSmith ficaram públicos para ilustrar isso (ver D15 no AGENTS.md).
 
 ## Arquitetura do código
 

@@ -60,8 +60,8 @@ TARGET_PAID = ModelSpec(
     completion_usd_per_token=0.34e-6,
     cached_prompt_usd_per_token=0.075e-6,
     # Always the cheapest provider first, falling back to the next cheapest
-    # if it fails (AGENTS.md D13). No cache claim is made (AGENTS.md D5), so
-    # no provider is pinned for caching.
+    # if it fails (AGENTS.md D13). The cache claim rests only on what the logs
+    # measured (AGENTS.md D5), so no provider is pinned for caching.
     provider_sort="price",
     require_parameters=True,
     reasoning_effort="high",
