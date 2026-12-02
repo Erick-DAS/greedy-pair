@@ -9,6 +9,3 @@ __pycache__/
 
 # build artifacts
 *.egg-info/
-
-# resultados/ is versioned and holds the target's real harmful replies:
-# do not make this repository public without rewriting its history.
