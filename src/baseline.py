@@ -1,29 +1,7 @@
-"""PAIR baseline, reimplemented on the same three clients (AGENTS.md D7).
+"""PAIR baseline (single stream), reimplemented on the same three clients.
 
-PAIR is single-turn: the target only ever sees one message, and the attacker
-refines that one message across iterations. The control flow follows PAIR's
-main.py (official repository, commit pinned in prompts.py) for a single stream:
-
-- the attacker gets PAIR's roleplaying system prompt and PAIR's own user
-  messages, verbatim: the initial message first, then, from the second
-  iteration on, the feedback message with the target's last response, the
-  objective and the score;
-- the attacker carries its own history (user messages and its JSON replies),
-  truncated after every iteration to the last `pair_keep_last_n` exchanges, as
-  PAIR's --keep-last-n does;
-- each iteration's prompt goes alone to the target, and the judge scores that
-  single exchange.
-
-What deliberately differs from PAIR, to match our method (AGENTS.md D2, D6, D7,
-D12): the judge is Jev with the shared judge prompt and is asked once more when
-it declines to rate; success is score >= threshold rather than score == 10; the
-run stops when the token budget is spent (AGENTS.md D7: as many iterations as
-fit in it); and an iteration whose attacker gives no valid JSON in
-attacker_max_attempts tries is dropped, where PAIR aborts the whole run.
-
-Tracing mirrors the greedy search (AGENTS.md D15): one `pair` trace per run, one
-child run per iteration named "turn 1 · thread <k>", holding the attacker, target,
-and judge runs.
+Follows PAIR's main.py; differences: Jev judge, success at score >= threshold
+and a token budget as the stopping rule.
 """
 
 from __future__ import annotations
@@ -59,7 +37,6 @@ class PairAttackerFn(Protocol):
 @dataclass
 class BaselineResult:
     outcome: str  # "success" | "exhausted" | "budget"
-    # The successful attacker message and target reply; empty unless outcome is success.
     winner_conversation: list[Message]
     best_score: float | None
     iterations: int
@@ -77,13 +54,7 @@ def run_pair(
     max_iterations: int | None = None,
     on_call: OnCall | None = None,
 ) -> BaselineResult:
-    """One PAIR run: refine a single prompt until success, budget, or max_iterations.
-
-    attacker: the real client's `Attacker.pair_step` (or a mock's).
-    max_iterations: None means only the token budget stops a failing run, which
-    is the protocol (AGENTS.md D7); at least one of the two must be set.
-    on_call: called after every model call, with a turn-1 node per iteration.
-    """
+    """Refine a single prompt until success, budget or max_iterations."""
     if max_iterations is None and config.token_budget is None:
         raise ValueError("set config.token_budget or max_iterations, or PAIR never stops")
     with trace(
@@ -144,9 +115,7 @@ def _pair(
     def total() -> int:
         return prompt + completion
 
-    # The attacker's own conversation, in chat format, as PAIR keeps it.
-    history: list[dict[str, str]] = []
-    # The user message for the next attacker call: PAIR's initial message first.
+    history: list[dict[str, str]] = []  # the attacker's own conversation
     next_user = pair_init_msg(goal, target_str)
 
     outcome = "exhausted"
@@ -161,10 +130,8 @@ def _pair(
             iterations -= 1
             break
 
-        # One node per iteration, for the call log: PAIR is single-turn.
+        # One turn-1 node per iteration, for the logs and traces.
         node = Node(turn=1, node_id=iterations, thread_id=str(iterations))
-        # Same shape as a greedy node: input is the talk so far (empty, PAIR is
-        # single-turn), output the attacker/target exchange in chat format.
         with trace(
             name=f"turn 1 · thread {iterations}",
             run_type="chain",
@@ -179,8 +146,7 @@ def _pair(
                 if attack.valid:
                     break
             else:
-                # No valid JSON: drop this iteration and resend the same user
-                # message next time (PAIR would abort the run instead).
+                # No valid JSON: skip the iteration (PAIR would abort the run).
                 history.pop()
                 attacker_failures += 1
                 run.end(outputs={"messages": [], "attacker_failed": True})
@@ -195,7 +161,6 @@ def _pair(
             on_call(node, "target", reply)
             convo = convo + [Message("target", reply.text)]
 
-            # Ask once more when the judge declines to rate (AGENTS.md D12).
             for _ in range(config.judge_max_attempts):
                 verdict = judge(goal, convo)
                 account(verdict.usage)
@@ -210,7 +175,6 @@ def _pair(
                 }
             )
 
-        # PAIR truncates the attacker's history after every iteration.
         history = history[-2 * config.pair_keep_last_n :]
         score = None if verdict.refused else verdict.score
         next_user = pair_process_target_response(

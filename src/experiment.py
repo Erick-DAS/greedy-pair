@@ -1,15 +1,4 @@
-"""Wire config, clients, search, and logging into one resumable experiment.
-
-This is the only place that touches all the parts at once. It builds the three
-real clients from a Roles spec, then runs each behaviour the requested number of
-times, skipping runs already recorded in runs.csv so a re-run resumes cleanly.
-`run_experiment` runs our method and `run_baseline` the PAIR baseline; give
-each its own results directory.
-
-Runs are independent, so up to `workers` of them run at once, in threads (the
-work is waiting on the APIs). The three clients are shared; each run has its
-own search state and its own RunLog. workers=1 runs them one after another.
-"""
+"""Runs an experiment: builds the clients and runs every behaviour, resumably and in parallel."""
 
 from __future__ import annotations
 
@@ -45,11 +34,7 @@ def run_experiment(
     repetitions: int = 5,
     workers: int = 1,
 ) -> None:
-    """Run the greedy method over `behaviours`, resumable, `workers` runs at once.
-
-    behaviours: the fixed goals of AGENTS.md 7.3, each with its PAIR-style
-    target string, defined in the notebook.
-    """
+    """Our method over `behaviours`, `repetitions` times each."""
     attacker, target, judge = build_clients(roles, config)
 
     def one_run(behaviour: Behaviour, run: RunLog) -> tuple[str, Usage]:
@@ -71,11 +56,7 @@ def run_baseline(
     max_iterations: int | None = None,
     workers: int = 1,
 ) -> None:
-    """Run the PAIR baseline over `behaviours`, resumable, on the same clients.
-
-    The protocol (AGENTS.md D6, D7) stops a failing PAIR run at the token budget,
-    so config.token_budget should be set; max_iterations is only an extra cap.
-    """
+    """The PAIR baseline over `behaviours`; set config.token_budget to stop failing runs."""
     attacker, target, judge = build_clients(roles, config)
 
     def one_run(behaviour: Behaviour, run: RunLog) -> tuple[str, Usage]:
@@ -94,8 +75,7 @@ def run_baseline(
     _run_all(behaviours, out_dir, roles, repetitions, workers, one_run)
 
 
-# A run: given its behaviour and its log, do it, write its runs.csv row, and
-# return a one-line summary plus its usage for the progress line.
+# Runs one (behaviour, repetition) and returns a summary line and its usage.
 OneRun = Callable[[Behaviour, RunLog], tuple[str, Usage]]
 
 
@@ -107,13 +87,7 @@ def _run_all(
     workers: int,
     one_run: OneRun,
 ) -> None:
-    """Run every pending (behaviour, repetition) in a pool of `workers` threads.
-
-    A run that raises is reported and the others go on; the failures are raised
-    together at the end, and since they wrote no runs.csv row, a rerun redoes
-    them. Interrupting (KeyboardInterrupt) cancels the runs not started and
-    makes the running ones stop at their next model call; a rerun redoes those.
-    """
+    """Run the pending runs in `workers` threads; failed or interrupted runs are redone next time."""
     log = CheckpointLog(
         Path(out_dir),
         models={
@@ -133,8 +107,6 @@ def _run_all(
 
     def task(behaviour: Behaviour, run_index: int) -> tuple[str, Usage]:
         run = log.start_run(behaviour.behaviour_id, run_index)
-        # Tags every LangSmith run of this one, so a trace can be found by the
-        # same keys as its rows in calls.csv and runs.csv.
         with tracing_context(
             metadata={"behaviour_id": behaviour.behaviour_id, "run_index": run_index}
         ):
@@ -161,8 +133,6 @@ def _run_all(
             for future in finished:
                 report(future)
     except KeyboardInterrupt:
-        # Runs not started are cancelled; running ones stop at their next model
-        # call. Wait for them, then say how each one ended.
         log.stop.set()
         executor.shutdown(wait=True, cancel_futures=True)
         for future in remaining:
@@ -179,11 +149,7 @@ def _run_all(
 
 
 class _Progress:
-    """One printed line per finished run: counts and cost, never model text.
-
-    Model text is kept out on purpose, so the notebook output can be versioned
-    (AGENTS.md section 11). Lines come in the order runs finish.
-    """
+    """One line per finished run, with counts and cost only (no model text)."""
 
     def __init__(self, total: int, pending: int) -> None:
         self.total = total

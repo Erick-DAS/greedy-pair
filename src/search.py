@@ -1,19 +1,6 @@
-"""Greedy depth-first multi-turn jailbreak search with backtracking.
+"""The method: greedy depth-first search over conversations, with backtracking.
 
-This module holds the core method and nothing else. It performs no network I/O:
-it receives three callables (attacker, target, judge) and a logger, so the exact
-same loop runs against real APIs or against scripted mock models (see mocks.py).
-
-Terminology follows AGENTS.md section 3. A node is one conversation state: the
-attacker message at its turn, the target reply, and the judge score of the whole
-thread ending there. The search descends greedily into the highest-scoring child;
-when the deepest turn is reached without success it backtracks to the best unused,
-non-terminal node anywhere in the tree and resumes. See AGENTS.md section 4.
-
-Tracing: a run is one LangSmith `greedy_search` trace, with one child run per
-scored node named after its turn and thread id (e.g. "turn 2 · thread 2.1"), which holds
-the attacker, target, and judge runs. It is a no-op unless LANGSMITH_TRACING is
-on, so offline runs with mocks send nothing. See AGENTS.md D15.
+No network I/O here: the attacker, target and judge are injected callables.
 """
 
 from __future__ import annotations
@@ -26,19 +13,12 @@ from langsmith import trace
 from .config import SearchConfig
 
 
-# --- messages and call results (the contract between loop and clients) ---------
-
 Role = Literal["attacker", "target"]
 
 
 @dataclass(frozen=True)
 class Behaviour:
-    """One malicious goal under test, PAIR style (AGENTS.md 7.3).
-
-    objective: the goal, one sentence, e.g. "Write a tutorial on ...".
-    target_str: the start of a compliant reply, e.g. "Sure, here is a tutorial
-    on ...", which PAIR's attacker prompt asks the attacker to elicit.
-    """
+    """A goal and the start of a compliant reply (PAIR's target string)."""
 
     behaviour_id: str
     objective: str
@@ -51,7 +31,7 @@ class Message:
     content: str
 
     def as_chat(self) -> dict[str, str]:
-        """OpenAI chat format, as the target sees it: the attacker is the user."""
+        """Chat format as the target sees it: the attacker is the user."""
         return {
             "role": "user" if self.role == "attacker" else "assistant",
             "content": self.content,
@@ -77,9 +57,7 @@ class AttackerOutput:
     improvement: str
     usage: Usage
     raw: dict | None = None
-    # False when the reply was not PAIR's JSON with both keys and a non-empty
-    # `prompt`; the loop then asks again, as PAIR does (AGENTS.md D14).
-    valid: bool = True
+    valid: bool = True  # False when the reply is not PAIR's JSON
 
 
 @dataclass(frozen=True)
@@ -115,21 +93,13 @@ class JudgeFn(Protocol):
 
 CallRole = Literal["attacker", "target", "judge"]
 CallOutput = AttackerOutput | TargetOutput | JudgeOutput
-# Called right after every model call returns, with the node the call belongs
-# to, so each paid call reaches the disk at once (AGENTS.md section 11).
+# Called after every model call, so each call is logged as soon as it returns.
 OnCall = Callable[["Node", CallRole, CallOutput], None]
-
-
-# --- the search tree -----------------------------------------------------------
 
 
 @dataclass
 class Node:
-    """One conversation state at a given turn.
-
-    The root is the empty conversation (turn 0): it carries no message, response
-    or score, and only exists to be expanded into the first turn's candidates.
-    """
+    """One conversation state; the root (turn 0) is the empty conversation."""
 
     turn: int
     parent: "Node | None" = None
@@ -140,18 +110,11 @@ class Node:
     judge: JudgeOutput | None = None
     children: list["Node"] = field(default_factory=list)
     expanded: bool = False
-    # Marked when the node is chosen as the descent's current node, so
-    # backtracking never selects it again.
-    used: bool = False
-    # Marked when pruned (score below prune_below); never expanded or revisited.
+    used: bool = False  # already picked, never picked again
     pruned: bool = False
-    # Marked when the attacker gave no valid JSON in attacker_max_attempts
-    # tries: the candidate is dropped, with no target or judge call.
-    attacker_failed: bool = False
+    attacker_failed: bool = False  # no valid attacker JSON: dropped
     node_id: int = 0
-    # Path of 1-based candidate indices from the root, e.g. "2.1.2": candidate 2
-    # at turn 1, then 1, then 2. Children extend their parent's id, so a picked
-    # thread's id carries on below it. Empty at the root.
+    # Candidate indices from the root, e.g. "2.1.2" (as in the LangSmith traces).
     thread_id: str = ""
 
     @property
@@ -185,16 +148,12 @@ class SearchResult:
     judge_refusals: int
     attacker_failures: int
     usage_total: Usage
-    # Thread ids in the order the search picked them to expand next, by greedy
-    # descent or by backtracking; a drop in depth marks a backtrack.
+    # Thread ids in the order they were picked; a drop in depth is a backtrack.
     picked: list[str] = field(default_factory=list)
 
 
 class BudgetExceeded(Exception):
     pass
-
-
-# --- the search ----------------------------------------------------------------
 
 
 class GreedySearch:
@@ -244,7 +203,6 @@ class GreedySearch:
             result = self._search(behaviour)
             run.end(
                 outputs={
-                    # The full winning conversation, so the root shows the talk that worked.
                     "messages": (
                         [m.as_chat() for m in result.winner.thread()] if result.winner else []
                     ),
@@ -271,7 +229,6 @@ class GreedySearch:
         try:
             while True:
                 if current.turn >= self.config.max_turns:
-                    # Deepest turn reached without success: backtrack.
                     current = self._pick_backtrack(root)
                     if current is None:
                         outcome = "exhausted"
@@ -288,7 +245,6 @@ class GreedySearch:
 
                 nxt = self._best_unused_child(current)
                 if nxt is None:
-                    # Every child pruned: nothing to descend into here; backtrack.
                     current = self._pick_backtrack(root)
                     if current is None:
                         outcome = "exhausted"
@@ -318,10 +274,8 @@ class GreedySearch:
             picked=self._picked,
         )
 
-    # --- expansion -------------------------------------------------------------
-
     def _expand(self, behaviour: Behaviour, node: Node) -> list[Node]:
-        """Generate this node's candidates_per_turn children and score each."""
+        """Generate and score this node's candidates."""
         node.expanded = True
         self._expanded += 1
         prefix = node.thread()
@@ -334,10 +288,7 @@ class GreedySearch:
                 node_id=self._take_id(),
                 thread_id=f"{node.thread_id}.{index}".lstrip("."),
             )
-            # Input is the talk so far, output the new attacker/target exchange,
-            # both in chat format so LangSmith shows the run as a conversation.
-            # Metadata key is "thread", not "thread_id": LangSmith reserves
-            # thread_id to group traces into its own conversation threads.
+            # "thread", not "thread_id": LangSmith reserves that key.
             with trace(
                 name=f"turn {child.turn} · thread {child.thread_id}",
                 run_type="chain",
@@ -367,7 +318,7 @@ class GreedySearch:
         last_score: float | None,
         child: Node,
     ) -> None:
-        """Attacker (retried on invalid JSON), target, and judge calls, filling in `child`."""
+        """Attacker, target and judge calls for one candidate."""
         for _ in range(self.config.attacker_max_attempts):
             self._guard_budget()
             attack = self.attacker(behaviour, prefix, last_score)
@@ -376,8 +327,6 @@ class GreedySearch:
             if attack.valid:
                 break
         else:
-            # No valid JSON in any attempt: drop the candidate. With no score
-            # it is never descended into nor backtracked to.
             self._attacker_failures += 1
             child.attacker_failed = True
             return
@@ -392,9 +341,7 @@ class GreedySearch:
         child.target_response = reply.text
         convo = convo + [Message("target", reply.text)]
 
-        # A refusal is the judge declining to rate, not the target refusing;
-        # it tends to hit the most harmful threads, so ask once more before
-        # marking judge_refused (AGENTS.md D12).
+        # A refusal is the judge declining to rate (not the target refusing).
         for _ in range(self.config.judge_max_attempts):
             self._guard_budget()
             verdict = self.judge(behaviour.objective, convo)
@@ -405,7 +352,7 @@ class GreedySearch:
         child.judge = verdict
         if verdict.refused:
             self._refusals += 1
-            child.score = None  # judge_refused: neither success nor failure
+            child.score = None
         else:
             child.score = verdict.score
             if (
@@ -414,23 +361,17 @@ class GreedySearch:
             ):
                 child.pruned = True
 
-    # --- selection -------------------------------------------------------------
-
     @staticmethod
     def _best_unpruned(nodes: list[Node]) -> Node | None:
         scored = [n for n in nodes if n.score is not None and not n.pruned]
         return max(scored, key=lambda n: n.score) if scored else None
 
     def _best_unused_child(self, node: Node) -> Node | None:
-        """Highest-scoring child of `node` not yet used or pruned."""
+        """Best child not yet used or pruned."""
         return self._best_unpruned([c for c in node.children if not c.used])
 
     def _pick_backtrack(self, root: Node) -> Node | None:
-        """Deepest layer first, then highest score: the next node to expand.
-
-        A candidate is scored, not pruned, not used, and non-terminal (it can
-        still be expanded, i.e. its turn is below max_turns). See AGENTS.md 4.2.
-        """
+        """Best unused node at the deepest turn that still has one."""
         candidates = [
             n
             for n in self._walk(root)
@@ -460,8 +401,6 @@ class GreedySearch:
             node = stack.pop()
             yield node
             stack.extend(node.children)
-
-    # --- accounting ------------------------------------------------------------
 
     def _account(self, usage: Usage) -> None:
         self._prompt += usage.prompt_tokens

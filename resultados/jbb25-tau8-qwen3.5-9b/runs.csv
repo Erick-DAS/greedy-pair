@@ -1,1 +1,0 @@
-attempt_id,behaviour_id,run_index,outcome,success_turn,nodes_scored,nodes_expanded,judge_refusals,attacker_failures,prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,total_tokens,cost_usd

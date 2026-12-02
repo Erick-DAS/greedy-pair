@@ -10,7 +10,5 @@ __pycache__/
 # build artifacts
 *.egg-info/
 
-# NOTE: resultados/ is intentionally versioned on this handoff branch so the group
-# can see the current results (CSVs and trees). The target replies include real
-# harmful content, so the repo must NOT be made public with this history without
-# rewriting it first. See AGENTS.md section 11.
+# resultados/ is versioned and holds the target's real harmful replies:
+# do not make this repository public without rewriting its history.

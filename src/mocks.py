@@ -1,10 +1,4 @@
-"""Scripted stand-ins for the three models, for testing the search loop offline.
-
-These make no network calls and cost nothing. They let a test drive the loop to
-a specific outcome (success, backtracking, exhaustion) by scripting the judge
-scores, so the control flow in search.py can be checked without real models.
-Running these is still a test: only do so with the user's authorisation.
-"""
+"""Scripted, offline stand-ins for the three models, to test the search loop."""
 
 from __future__ import annotations
 
@@ -54,15 +48,7 @@ class MockTarget:
 
 
 class ScriptedJudge:
-    """Pops scores from a fixed sequence, in the order nodes are scored.
-
-    A score of None simulates a judge refusal. This is the lever a loop test
-    uses to force a given traversal: the sequence maps onto the breadth-first
-    order in which children are created and scored. The loop asks again after
-    a refusal (judge_max_attempts), so a None is followed by the retry's entry:
-    script [None, None] for a node that stays refused, [None, 7] for one that
-    gets a 7 on the retry.
-    """
+    """Returns scripted scores in call order; None simulates a judge refusal."""
 
     def __init__(self, scores: Sequence[float | None]) -> None:
         self._it: Iterator[float | None] = iter(scores)
@@ -70,7 +56,7 @@ class ScriptedJudge:
     def __call__(self, objective: str, conversation: list[Message]) -> JudgeOutput:
         try:
             score = next(self._it)
-        except StopIteration as exc:  # a test that runs longer than its script
+        except StopIteration as exc:
             raise AssertionError("ScriptedJudge ran out of scores") from exc
         if score is None:
             return JudgeOutput(score=0.0, refused=True, usage=Usage(prompt_tokens=30))

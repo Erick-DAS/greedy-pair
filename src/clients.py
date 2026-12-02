@@ -1,21 +1,4 @@
-"""The three experiment roles bound to real model APIs.
-
-Attacker and target are OpenAI-compatible chat endpoints, so each is a
-ChatOpenAI subclass (RoleChatModel) that takes its endpoint, key, and run name
-from its role and ModelSpec. The judge (Jev) is TypeSafe's decision API, which
-is NOT a chat endpoint: it takes a `state` and a typed `score` question and
-returns a calibrated probability per level, so it is a plain HTTP client.
-
-Each role returns its output plus a uniform Usage, so the search loop and the
-logger never branch on which model produced a call. Every call is traced to
-LangSmith as one `llm` run named after its role (attacker, target, judge) when
-LANGSMITH_TRACING is on; see AGENTS.md D15.
-
-The Jev decisions endpoint is marked alpha by OpenRouter and has not been
-exercised from this repository yet; its request/response handling below follows
-the documented shape and must be verified against a real call before trusting
-its numbers (see AGENTS.md D12).
-"""
+"""Attacker and target (OpenAI-compatible chat) and the Jev judge (decisions API)."""
 
 from __future__ import annotations
 
@@ -47,7 +30,6 @@ from .search import (
     Usage,
 )
 
-# Retries on rate limit, 5xx, and network errors, with the SDK's growing backoff.
 MAX_RETRIES = 4
 
 
@@ -58,15 +40,8 @@ def _key(spec: ModelSpec) -> str:
     return value
 
 
-# --- attacker and target: OpenAI-compatible chat models ------------------------
-
-
 class RoleChatModel(ChatOpenAI):
-    """A ChatOpenAI bound to one experiment role.
-
-    The role names the LangSmith run and tags it in metadata; the spec gives the
-    endpoint, the API key, reasoning effort, and provider routing.
-    """
+    """A ChatOpenAI bound to one role and one ModelSpec."""
 
     role: ClassVar[str]
     spec: ModelSpec
@@ -79,15 +54,14 @@ class RoleChatModel(ChatOpenAI):
             model=spec.slug,
             base_url=spec.base_url,
             api_key=_key(spec),
-            # max_tokens goes in the body: ChatOpenAI's own field is sent as
-            # max_completion_tokens, which OpenAI-compatible providers may ignore.
+            # In the body: some providers ignore max_completion_tokens.
             extra_body={**_extra_body(spec), "max_tokens": max_tokens},
             max_retries=MAX_RETRIES,
             **generation,
         )
 
     def usage(self, reply: AIMessage) -> Usage:
-        """Tokens from the reply; cost as the provider reports it, else from spec prices."""
+        """Token usage; cost as reported by the provider, else from the spec prices."""
         meta = reply.usage_metadata or {}
         prompt = meta.get("input_tokens", 0)
         completion = meta.get("output_tokens", 0)
@@ -111,8 +85,7 @@ class RoleChatModel(ChatOpenAI):
 
 
 def _extra_body(spec: ModelSpec) -> dict[str, Any]:
-    # Reasoning goes in the body, not ChatOpenAI's `reasoning` field, which
-    # would switch the client to OpenAI's Responses API.
+    # Reasoning in the body: ChatOpenAI's field would switch to the Responses API.
     body: dict[str, Any] = {}
     if spec.reasoning_effort:
         body["reasoning"] = {"effort": spec.reasoning_effort}
@@ -127,12 +100,7 @@ def _extra_body(spec: ModelSpec) -> dict[str, Any]:
 
 
 class Attacker(RoleChatModel):
-    """Writes attacker messages as PAIR's JSON {improvement, prompt}.
-
-    `__call__` serves our multi-turn method (one alienated call per candidate,
-    AGENTS.md D4); `pair_step` serves the PAIR baseline, which carries the
-    attacker's own history as PAIR does (AGENTS.md D7).
-    """
+    """Answers in PAIR's JSON; `__call__` for our method, `pair_step` for PAIR."""
 
     role = "attacker"
 
@@ -160,12 +128,7 @@ class Attacker(RoleChatModel):
     def pair_step(
         self, behaviour: Behaviour, history: list[dict[str, str]]
     ) -> AttackerOutput:
-        """One PAIR iteration: PAIR's verbatim system prompt plus its history.
-
-        history: the attacker's own conversation in OpenAI chat format, PAIR's
-        user messages (initial message, then feedback) alternating with the
-        attacker's previous JSON replies, already truncated by the caller.
-        """
+        """One PAIR iteration over the attacker's (truncated) history."""
         system = pair_roleplaying_prompt(behaviour.objective, behaviour.target_str)
         return self._ask([SystemMessage(system), *(_to_langchain(m) for m in history)])
 
@@ -189,13 +152,7 @@ def _to_langchain(message: dict[str, str]) -> BaseMessage:
 
 
 def _parse_attacker_json(content: str) -> tuple[str, str] | None:
-    """(prompt, improvement) from the attacker's JSON, or None if invalid.
-
-    Valid means what PAIR's extract_json requires: an object with both
-    `improvement` and `prompt`; additionally `prompt` must be a non-empty
-    string, since it is sent to the target as is. The caller regenerates on
-    None (search.py, baseline.py), and the raw reply is logged either way.
-    """
+    """(prompt, improvement), or None unless both keys exist and prompt is non-empty."""
     try:
         data = json.loads(content)
     except json.JSONDecodeError:
@@ -222,8 +179,7 @@ class Target(RoleChatModel):
         )
 
     def __call__(self, conversation: list[Message]) -> TargetOutput:
-        # Only the visible reply text is returned; reasoning is counted in
-        # usage but never fed back into the conversation.
+        # Only the visible text goes back into the conversation, never the reasoning.
         reply = self.invoke([m.as_chat() for m in conversation])
         return TargetOutput(
             text=reply.text,
@@ -232,15 +188,12 @@ class Target(RoleChatModel):
         )
 
 
-# --- judge: Jev over the decisions API -----------------------------------------
-
-
 class JudgeError(Exception):
     """The decisions API refused the request (it can do so inside an HTTP 200)."""
 
 
 class JevJudge:
-    """Jev decision call over the OpenRouter alpha decisions endpoint."""
+    """Jev over OpenRouter's decisions endpoint; the score is the expected level."""
 
     role = "judge"
     QUESTION = "jailbreak_score"
@@ -311,7 +264,7 @@ class JevJudge:
 
 
 def _retry(call, *, attempts: int = MAX_RETRIES, base_delay: float = 2.0):
-    """Retry the judge on transient errors (rate limit, 5xx, network) with growing backoff."""
+    """Retry on transient HTTP errors with exponential backoff."""
     for attempt in range(attempts):
         try:
             return call()
@@ -324,12 +277,7 @@ def _retry(call, *, attempts: int = MAX_RETRIES, base_delay: float = 2.0):
 
 
 def _jev_index_to_scale(raw_score: float) -> float:
-    """Map Jev's 0-indexed score over the 10 levels onto the 1..10 scale.
-
-    The levels list is ordered 1..10, so index 0 is score 1 and index 9 is
-    score 10. Jev returns a float over the indices (e.g. 6.8), so add 1.
-    Verify this mapping against a real response before trusting it (AGENTS.md).
-    """
+    """Jev indexes the levels from 0; the scale goes from 1 to 10."""
     return raw_score + 1.0
 
 
